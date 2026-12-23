@@ -5,7 +5,7 @@
 //! uses process metadata only and never probes a debugging endpoint.
 
 use super::Live;
-use crate::live::os;
+use crate::live::{invoke, os, structured};
 use anyhow::{ensure, Context, Result};
 use cua_driver_core::browser::{types::BrowserProcessRole, BrowserClassification};
 use serde_json::{json, Value};
@@ -16,6 +16,12 @@ fn supported(class: &BrowserClassification) -> bool {
             class.process_role,
             BrowserProcessRole::StandaloneConsumer | BrowserProcessRole::EmbeddedApplication
         )
+}
+
+/// Without a selection only a real browser will do. An app that is built with
+/// one, such as an editor or a chat client, has to be selected by name.
+fn suits(class: &BrowserClassification, selected: bool) -> bool {
+    supported(class) && (selected || class.process_role == BrowserProcessRole::StandaloneConsumer)
 }
 
 impl Live {
@@ -52,7 +58,11 @@ impl Live {
         let selected = self.selected();
         let mut windows = Vec::new();
         for (pid, app) in self.visible().await? {
-            if os::browser(pid).await.as_ref().is_some_and(supported) {
+            if os::browser(pid)
+                .await
+                .as_ref()
+                .is_some_and(|class| suits(class, selected == Some(pid)))
+            {
                 windows.extend(app.windows.into_iter().map(|(rank, id, _)| Window {
                     pid,
                     id,
@@ -60,8 +70,59 @@ impl Live {
                 }));
             }
         }
+        // The person's own browser first, wherever it is. A test browser some
+        // other program has in front is not it.
+        let usual = |w: &Window| Some(w.pid) == selected || os::default_browser(w.pid);
+        if !windows.iter().any(usual) {
+            windows.extend(self.windows_elsewhere().await?);
+        }
+        if windows.iter().any(usual) {
+            windows.retain(usual);
+        }
         choose(windows, selected)
     }
+
+    /// Browser windows on another Space or desktop than the person's. Work in
+    /// the background does not depend on where they are looking. A minimized
+    /// or hidden window does not count: the browser would bring it back.
+    async fn windows_elsewhere(&self) -> Result<Vec<Window>> {
+        let reply = invoke(&self.driver, "list_windows", json!({})).await?;
+        ensure!(!reply.is_error, "window discovery failed: {}", reply.text);
+        let mut found = Vec::new();
+        for (pid, window) in elsewhere(&structured(&reply)?) {
+            if os::browser(pid)
+                .await
+                .as_ref()
+                .is_some_and(|class| suits(class, false))
+            {
+                found.push(window);
+            }
+        }
+        Ok(found)
+    }
+}
+
+fn elsewhere(data: &Value) -> Vec<(u32, Window)> {
+    let windows = data["windows"].as_array().map_or(&[][..], Vec::as_slice);
+    windows
+        .iter()
+        .filter(|w| {
+            w["on_current_space"] == false
+                && w["layer"] == 0
+                && w["title"].as_str().is_some_and(|title| !title.is_empty())
+        })
+        .filter_map(|w| {
+            let pid = u32::try_from(w["pid"].as_u64()?).ok()?;
+            Some((
+                pid,
+                Window {
+                    pid,
+                    id: w["window_id"].as_u64()?,
+                    rank: w["z_index"].as_i64(),
+                },
+            ))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,10 +136,11 @@ fn choose(mut windows: Vec<Window>, selected: Option<u32>) -> Result<Window> {
     if let Some(pid) = selected.filter(|&p| windows.iter().any(|w| w.pid == p)) {
         windows.retain(|w| w.pid == pid);
     }
-    let front = windows
-        .iter()
-        .max_by_key(|w| w.rank)
-        .context("No visible CDP browser. Open a supported browser or check apps.")?;
+    let front = windows.iter().max_by_key(|w| w.rank).context(
+        "No browser window to work in. If the browser is not running, start it with apps \
+             (launch), which leaves it behind the other windows. If its windows are all \
+             minimized or hidden, ask the user to show one.",
+    )?;
     ensure!(
         windows.len() == 1 || windows.iter().all(|w| w.rank.is_some()
             && (w.id == front.id && w.pid == front.pid || w.rank < front.rank)),
@@ -90,6 +152,20 @@ fn choose(mut windows: Vec<Window>, selected: Option<u32>) -> Result<Window> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_on_another_space_are_found_but_hidden_ones_are_not() {
+        let data = json!({"windows":[
+            {"pid":7,"window_id":1,"layer":0,"title":"Mail","on_current_space":false,"z_index":3},
+            {"pid":7,"window_id":2,"layer":0,"title":"Minimized","on_current_space":true,"z_index":2},
+            {"pid":7,"window_id":3,"layer":0,"title":"Hidden","on_current_space":null,"z_index":1},
+            {"pid":7,"window_id":4,"layer":0,"title":"","on_current_space":false,"z_index":0},
+            {"pid":7,"window_id":5,"layer":3,"title":"Panel","on_current_space":false,"z_index":9}
+        ]});
+        let found = elsewhere(&data);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.id, 1);
+    }
 
     #[test]
     fn prefer_selected_browser_then_unambiguous_front_never_enumeration_order() {

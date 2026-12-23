@@ -1241,6 +1241,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         )
     }
 
+    fn keeps_remote_debugging_on(&self) -> bool {
+        true
+    }
+
     fn guard_background_attach(
         &self,
         browser_pid: i64,

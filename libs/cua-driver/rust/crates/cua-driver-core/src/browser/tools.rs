@@ -150,7 +150,11 @@ pub(crate) async fn browser_protected_resource_scope(
         .await?;
     let target = validated.record;
     let tab = validated.tab;
-    let navigation = (args["method"] == "Page.navigate").then_some(&args["params"]["url"]);
+    let navigation = matches!(
+        args["method"].as_str(),
+        Some("Page.navigate" | "Target.createTarget")
+    )
+    .then_some(&args["params"]["url"]);
     let requested_origin = if let Some(destination) = navigation {
         let requested = destination
             .as_str()
@@ -206,6 +210,7 @@ fn format_bind_result(target_id: String, record: &super::store::TargetRecord) ->
                 "title": t.title,
                 "url": t.url,
                 "active": t.active,
+                "hidden": t.hidden,
             })
         })
         .collect();
@@ -613,7 +618,12 @@ impl BrowserCdpTool {
             name: "browser_cdp".into(),
             description: "Send one policy-filtered Chrome DevTools Protocol command to an \
                 exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. \
-                Runtime.evaluate executes JavaScript with the page's privileges."
+                Runtime.evaluate executes JavaScript with the page's privileges. \
+                Target.createTarget with params.url opens a tab of the caller's own and returns \
+                its tab_id. It has the browser's sign-ins, but the browser does not show it \
+                anywhere; with params.in_window it is an inactive tab of the bound window. \
+                Target.closeTarget closes the given tab if it was opened that way. What a \
+                page opens from a hidden tab is listed in opened."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -637,8 +647,14 @@ impl BrowserCdpTool {
     }
 }
 
+/// The two tab commands the driver carries out itself instead of passing the
+/// caller's parameters to the browser.
+fn is_tab_lifecycle(method: &str) -> bool {
+    matches!(method, "Target.createTarget" | "Target.closeTarget")
+}
+
 fn validate_tab_command(method: &str, params: &Value) -> Result<(), String> {
-    if !CdpMethodPolicy::allows_tab_command(method) {
+    if !is_tab_lifecycle(method) && !CdpMethodPolicy::allows_tab_command(method) {
         return Err(format!(
             "CDP policy blocked {method:?}. Use a supported tab command such as \
              Page.navigate, Runtime.evaluate, DOM.querySelector or Input.dispatchMouseEvent."
@@ -663,19 +679,32 @@ fn validate_tab_command(method: &str, params: &Value) -> Result<(), String> {
             "Page.reload does not admit a script on load. Use Runtime.evaluate separately.".into(),
         );
     }
-    if method == "Page.navigate" {
+    if is_tab_lifecycle(method) {
+        let known = if method == "Target.createTarget" {
+            &["in_window", "url"][..]
+        } else {
+            &[]
+        };
+        if let Some(key) = params
+            .as_object()
+            .and_then(|p| p.keys().find(|key| !known.contains(&key.as_str())))
+        {
+            return Err(format!("{method} does not take params.{key}"));
+        }
+    }
+    if matches!(method, "Page.navigate" | "Target.createTarget") {
         let raw = params["url"]
             .as_str()
-            .ok_or("Page.navigate requires params.url")?;
+            .ok_or_else(|| format!("{method} requires params.url"))?;
         let valid = raw == "about:blank"
             || raw.split_once("://").is_some_and(|(scheme, _)| {
                 (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
                     && url::Url::parse(raw).is_ok_and(|url| url.has_host())
             });
         if !valid {
-            return Err(
-                "Page.navigate requires an absolute http:// or https:// URL or about:blank".into(),
-            );
+            return Err(format!(
+                "{method} requires an absolute http:// or https:// URL or about:blank"
+            ));
         }
     }
     Ok(())
@@ -806,6 +835,26 @@ impl Tool for BrowserCdpTool {
                 format!("{method} may activate the browser. Foreground delivery requires host approval."))
                 .to_tool_result();
         }
+        if is_tab_lifecycle(&method) {
+            let done = if method == "Target.closeTarget" {
+                self.engine
+                    .close_opened_tab(&validated)
+                    .await
+                    .map(|()| json!({"status":"ok"}))
+            } else {
+                let url = params["url"].as_str().unwrap_or_default();
+                self.engine
+                    .open_tab(&session, &validated, url, params["in_window"] == true)
+                    .await
+                    .map(
+                        |(tab_id, hidden)| json!({"status":"ok", "tab_id":tab_id, "hidden":hidden}),
+                    )
+            };
+            return match done {
+                Ok(receipt) => ToolResult::text("ok").with_structured(receipt),
+                Err(refusal) => refusal.to_tool_result(),
+            };
+        }
         let conn = &validated.conn;
         let target = &validated.tab.cdp_target_id;
         let state = conn.browser_state();
@@ -880,6 +929,13 @@ impl Tool for BrowserCdpTool {
             return ToolResult::error(error);
         }
         let mut receipt = json!({"status":"ok", "nav_epoch":after});
+        let opened = self.engine.adopt_popups(&session, &validated).await;
+        if !opened.is_empty() {
+            receipt["opened"] = opened
+                .iter()
+                .map(|(tab_id, url)| json!({"tab_id":tab_id, "url":url}))
+                .collect();
+        }
         if full_tree
             && result["nodes"].as_array().is_some_and(|nodes| {
                 nodes.iter().any(|n| n["role"]["value"] == "Iframe")
@@ -2390,6 +2446,7 @@ mod tests {
         tabs.insert(
             tab_id.clone(),
             crate::browser::store::TabRecord {
+                hidden: false,
                 tab_id: tab_id.clone(),
                 cdp_target_id: "CDPX".into(),
                 title: "Mock".into(),
@@ -2449,6 +2506,7 @@ mod tests {
         tabs.insert(
             tab_id.clone(),
             crate::browser::store::TabRecord {
+                hidden: false,
                 tab_id: tab_id.clone(),
                 cdp_target_id: "CDPX".into(),
                 title: "Mock".into(),
@@ -2552,6 +2610,7 @@ mod tests {
             tabs.insert(
                 id.into(),
                 crate::browser::store::TabRecord {
+                    hidden: false,
                     tab_id: id.into(),
                     cdp_target_id: format!("cdp-{id}"),
                     title: title.into(),

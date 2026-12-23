@@ -154,11 +154,16 @@ impl SessionManifest {
                     ));
                 }
             }
-            "browser_cdp" if args["method"] == "Page.navigate" => {
+            "browser_cdp"
+                if matches!(
+                    args["method"].as_str(),
+                    Some("Page.navigate" | "Target.createTarget")
+                ) =>
+            {
                 let url = args
                     .pointer("/params/url")
                     .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| "Page.navigate requires params.url".to_owned())?;
+                    .ok_or_else(|| "opening a page requires params.url".to_owned())?;
                 self.authorize_browser_url(url)?;
             }
             // An origin ceiling cannot bound arbitrary page code or a history entry.

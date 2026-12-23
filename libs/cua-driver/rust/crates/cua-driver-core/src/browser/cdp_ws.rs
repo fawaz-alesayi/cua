@@ -108,9 +108,13 @@ const TAB_METHODS: &[&str] = &[
 const EXISTING_PROFILE_INTERNAL_METHODS: &[&str] = &[
     "Browser.getWindowBounds",
     "Browser.getWindowForTarget",
+    "Emulation.setDeviceMetricsOverride",
+    "Emulation.setFocusEmulationEnabled",
     "Page.enable",
     "Page.setLifecycleEventsEnabled",
     "Target.attachToTarget",
+    "Target.closeTarget",
+    "Target.createTarget",
     "Target.getTargetInfo",
     "Target.getTargets",
     "Target.setAutoAttach",
@@ -1439,7 +1443,6 @@ mod tests {
             "Network.enable",
             "Fetch.enable",
             "Emulation.setUserAgentOverride",
-            "Emulation.setDeviceMetricsOverride",
             "Emulation.setTimezoneOverride",
         ] {
             let error = conn.call(None, method, json!({})).await.unwrap_err();
@@ -1448,6 +1451,10 @@ mod tests {
                 "{method}: {error}"
             );
         }
+        // The driver sizes its own hidden tabs. No caller can ask for it.
+        assert!(!CdpMethodPolicy::allows_tab_command(
+            "Emulation.setDeviceMetricsOverride"
+        ));
         assert!(
             seen.lock().unwrap().is_empty(),
             "refused methods must not reach the browser socket"

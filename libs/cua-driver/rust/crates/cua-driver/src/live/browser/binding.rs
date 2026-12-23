@@ -7,7 +7,7 @@
 use super::*;
 use crate::live::target::Target;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 #[derive(Default)]
 pub(super) enum Attachment {
@@ -23,6 +23,8 @@ pub(super) struct Binding {
     pub tabs: Vec<Tab>,
     pub tab_id: String,
     pinned: bool,
+    /// The tabs that were there before the agent had one.
+    pub theirs: HashSet<String>,
     pub last_view: Option<page::LastView>,
 }
 
@@ -33,7 +35,10 @@ pub(super) struct Tab {
     tab_id: String,
     pub title: String,
     pub url: String,
+    #[serde(default)]
     active: Option<bool>,
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 impl Session {
@@ -105,10 +110,26 @@ impl Binding {
         Ok(json!({"target_id":self.target_id,"tab_id":self.tab()?.tab_id}))
     }
 
+    pub(super) fn pinned(&self) -> bool {
+        self.pinned
+    }
+
+    /// Working in a tab that no window shows. Nothing about the windows then
+    /// matters, not even whether there is one.
+    fn on_hidden(&self) -> bool {
+        self.pinned && self.tab().is_ok_and(|tab| tab.hidden)
+    }
+
+    fn list(&self) -> String {
+        let tabs: Vec<_> = self.tabs.iter().map(|t| page::tab_line(t)).collect();
+        tabs.join(" | ")
+    }
+
     fn select(&mut self, id: &str) -> Result<()> {
         ensure!(
             self.tabs.iter().any(|t| t.id == id),
-            "Unknown tab {id:?}. Choose an id from Tabs."
+            "Unknown tab {id:?}. The tabs are: {}",
+            self.list()
         );
         self.tab_id = id.to_owned();
         self.pinned = true;
@@ -195,6 +216,17 @@ impl Host<'_> {
     // This is the only automatic retry. It runs before any step is dispatched,
     // never in response to failure or uncertain delivery of an input command.
     pub(super) async fn attach(&mut self) -> Result<()> {
+        // An agent that has a tab stays with it, whichever window or browser
+        // the person looks at meanwhile.
+        if self
+            .live
+            .browser
+            .attached()
+            .is_some_and(|b| b.pinned && b.driver.target.verify().is_ok())
+            && (self.binding()?.on_hidden() || self.refresh_binding().await.is_ok())
+        {
+            return Ok(());
+        }
         let window = match self.live.browser_window().await {
             Ok(window) => window,
             Err(error) => {
@@ -266,6 +298,7 @@ impl Host<'_> {
             driver,
             window_id: window.id,
             target_id: string(&data["target_id"])?.into(),
+            theirs: tabs.iter().map(|t| t.id.clone()).collect(),
             tabs,
             tab_id,
             pinned,
@@ -321,8 +354,77 @@ impl Host<'_> {
         Ok(())
     }
 
+    /// List a hidden tab the driver opened. Returns its short id.
+    fn add_hidden(&mut self, tab_id: &str, url: &str) -> Result<String> {
+        self.live.browser.next_id += 1;
+        let id = format!("t{}", self.live.browser.next_id);
+        self.live.browser.attached_mut()?.tabs.push(Tab {
+            id: id.clone(),
+            tab_id: tab_id.to_owned(),
+            title: String::new(),
+            url: url.to_owned(),
+            active: None,
+            hidden: true,
+        });
+        Ok(id)
+    }
+
+    /// Hidden tabs for what the page wanted to open.
+    pub(super) fn adopt_popups(&mut self) -> Result<()> {
+        let opened = std::mem::take(&mut *self.popups.lock().unwrap());
+        for (tab_id, url) in opened {
+            let id = self.add_hidden(&tab_id, &url)?;
+            self.log
+                .push(format!("The page opened {id}: {url}. Go there with tab."));
+        }
+        Ok(())
+    }
+
+    /// Work in the tab the driver just opened. Returns its short id.
+    pub(super) async fn adopt_tab(&mut self, receipt: &Value, url: &str) -> Result<String> {
+        let tab_id = string(&receipt["tab_id"])?;
+        if receipt["hidden"] == true {
+            let id = self.add_hidden(tab_id, url)?;
+            self.live.browser.attached_mut()?.select(&id)?;
+            return Ok(id);
+        }
+        self.refresh_tabs().await?;
+        let binding = self.live.browser.attached_mut()?;
+        let id = binding
+            .tabs
+            .iter()
+            .find(|t| t.tab_id == tab_id)
+            .map(|t| t.id.clone())
+            .context("The new tab is not in this window. Check the tabs.")?;
+        binding.select(&id)?;
+        Ok(id)
+    }
+
+    /// The tab in use is closed. Go back to the agent's latest other one, such
+    /// as the page a closed pop-up came from.
+    pub(super) fn drop_tab(&mut self) -> Result<Option<String>> {
+        let binding = self.live.browser.attached_mut()?;
+        let gone = std::mem::take(&mut binding.tab_id);
+        binding.tabs.retain(|t| t.id != gone);
+        let back = binding.tabs.iter().rev().find(|t| t.hidden);
+        let back = back.map(|t| t.id.clone());
+        binding.pinned = back.is_some();
+        binding.tab_id = back
+            .clone()
+            .or_else(|| binding.tabs.first().map(|t| t.id.clone()))
+            .unwrap_or_default();
+        binding.last_view = None;
+        Ok(back)
+    }
+
+    /// Whether the list of tabs has to be read again after the steps.
+    pub(super) fn tabs_may_differ(&self) -> bool {
+        self.dirty_tabs && self.binding().is_ok_and(|b| b.pinned && !b.on_hidden())
+    }
+
     pub(super) async fn select_tab(&mut self, id: &str) -> Result<()> {
-        if self.dirty_tabs {
+        let hidden = self.binding()?.tabs.iter().any(|t| t.id == id && t.hidden);
+        if !hidden && (self.dirty_tabs || self.binding()?.on_hidden()) {
             self.refresh_tabs().await?;
         }
         self.live.browser.attached_mut()?.select(id)
@@ -340,6 +442,7 @@ mod tests {
             title: String::new(),
             url: String::new(),
             active: Some(active),
+            hidden: false,
         }
     }
 

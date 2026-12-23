@@ -5,6 +5,7 @@
 //! before dispatching any CDP command. Session-local ids never select an
 //! unverified target, even when reusing a live connection.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use indexmap::IndexMap;
@@ -39,6 +40,15 @@ pub const BOUNDS_TOLERANCE_PX: f64 = 8.0;
 pub(crate) const DIALOG_SUBSCRIPTION_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(2);
 
+/// The size of a tab that no window shows.
+const HIDDEN_TAB_SIZE: (u32, u32) = (1280, 900);
+
+struct OpenedTab {
+    session: String,
+    hidden: bool,
+    conn: Weak<CdpConnection>,
+}
+
 pub struct BrowserEngine {
     pub(crate) platform: Arc<dyn BrowserPlatform>,
     pub(crate) store: BrowserStore,
@@ -49,6 +59,9 @@ pub struct BrowserEngine {
     pub(crate) approval_broker: Arc<crate::consent::ApprovalBroker>,
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: KeyedGates<(ProcessFingerprint, String)>,
+    /// CDP target ids of the tabs this driver opened. Only these can be
+    /// closed: every other tab belongs to the person.
+    opened_tabs: Mutex<HashMap<String, OpenedTab>>,
     reconnect_gates: ReconnectGates,
     session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
     weak_self: Weak<Self>,
@@ -379,6 +392,7 @@ impl BrowserEngine {
             approval_broker,
             protected_resource_ownership,
             mutation_gates: KeyedGates::new(),
+            opened_tabs: Mutex::default(),
             reconnect_gates: ReconnectGates::new(),
             session_end_hook: Mutex::new(None),
             weak_self: weak_self.clone(),
@@ -389,6 +403,18 @@ impl BrowserEngine {
             register_scoped_fallible_session_end_hook("browser_state", move |session_id| {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
+                    let hidden = engine.take_hidden_tabs(session_id);
+                    if let (false, Ok(runtime)) =
+                        (hidden.is_empty(), tokio::runtime::Handle::try_current())
+                    {
+                        runtime.spawn(async move {
+                            for (conn, id) in hidden {
+                                let _ = conn
+                                    .call(None, "Target.closeTarget", json!({ "targetId": id }))
+                                    .await;
+                            }
+                        });
+                    }
                     engine.store.remove_session(session_id);
                     engine.cleanup_prepared_session(session_id);
                     let ended = engine.existing_profile_grants.end_session(session_id);
@@ -1367,6 +1393,7 @@ impl BrowserEngine {
                     title: c.title.clone(),
                     url: c.url.clone(),
                     active: selected_cdp_target_id.map(|selected| selected == c.cdp_target_id),
+                    hidden: false,
                     generation: grant.as_ref().map_or(0, |grant| grant.generation),
                 },
             );
@@ -1538,10 +1565,16 @@ impl BrowserEngine {
             ));
         }
 
-        // 2. Native window still exists and is still owned by the pid.
-        let native = self
-            .native_window_checked(record.pid, record.window_id)
-            .await?;
+        // 2. Native window still exists and is still owned by the pid. A
+        //    hidden tab lives in none, and goes on when the window is closed.
+        let native = if tab.hidden {
+            None
+        } else {
+            Some(
+                self.native_window_checked(record.pid, record.window_id)
+                    .await?,
+            )
+        };
 
         // 3. Endpoint still owned and unchanged.
         let endpoint = if let Some(grant) = &grant {
@@ -1571,75 +1604,22 @@ impl BrowserEngine {
         // 4. CDP target still a page in the bound CDP window, with either
         //    matching geometry or the same singleton cardinality proof.
         let conn = self.connection_for_record(session, &record).await?;
-        let candidates = self.window_candidates(&conn).await?;
-        let live = candidates
-            .iter()
-            .find(|c| c.cdp_target_id == tab.cdp_target_id)
-            .ok_or_else(|| {
+        if let Some(native) = &native {
+            self.prove_tab_in_window(&record, &tab, native, &conn)
+                .await?;
+        } else {
+            conn.call(
+                None,
+                "Target.getTargetInfo",
+                json!({ "targetId": tab.cdp_target_id }),
+            )
+            .await
+            .map_err(|_| {
                 refuse(
                     BrowserRefusalCode::BrowserTabNotFound,
-                    format!("tab {tab_id} no longer has a live CDP page target"),
+                    format!("tab {tab_id} is gone; open another one"),
                 )
             })?;
-        if let Some(bound_window_id) = record.cdp_window_id {
-            if live.cdp_window_id != Some(bound_window_id) {
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "the tab moved to a different browser window since binding",
-                ));
-            }
-            let geometry_matches = live
-                .bounds
-                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, BOUNDS_TOLERANCE_PX));
-            let correlation_still_exact = if geometry_matches {
-                true
-            } else {
-                let only_native_window = self
-                    .platform
-                    .is_only_exact_native_window(record.pid, record.window_id)
-                    .await?;
-                cardinality_exact_candidate(
-                    &native.title,
-                    native.title_shape,
-                    &candidates,
-                    only_native_window,
-                )
-                .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
-            };
-            if !correlation_still_exact {
-                let loss = diagnose_correlation_loss(
-                    &native,
-                    Some(bound_window_id),
-                    live.bounds,
-                    &candidates,
-                    BOUNDS_TOLERANCE_PX,
-                );
-                return Err(refuse(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!(
-                        "CDP window no longer has an exact geometry or singleton-cardinality \
-                         correlation with the native window — refusing to mutate it: {}",
-                        loss.hint
-                    ),
-                )
-                .with_detail(json!({
-                    "cause": loss.cause,
-                    "native_bounds": native.bounds,
-                    "browser_window_bounds": live.bounds,
-                })));
-            }
-        } else if candidates.len() != 1
-            || live.cdp_window_id.is_some()
-            || self
-                .platform
-                .is_only_exact_native_window(record.pid, record.window_id)
-                .await?
-                != Some(true)
-        {
-            return Err(refuse(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the embedded browser is no longer provably single-page and single-window",
-            ));
         }
 
         // Keep page-local CDP handles usable across raw commands. Only reuse
@@ -1681,6 +1661,88 @@ impl BrowserEngine {
             tab,
             cdp_session,
         })
+    }
+
+    /// The CDP target is still a page in the bound CDP window, and that is
+    /// still the bound native window.
+    async fn prove_tab_in_window(
+        &self,
+        record: &TargetRecord,
+        tab: &TabRecord,
+        native: &NativeWindowInfo,
+        conn: &CdpConnection,
+    ) -> Result<(), BrowserRefusal> {
+        let candidates = self.window_candidates(conn).await?;
+        let live = candidates
+            .iter()
+            .find(|c| c.cdp_target_id == tab.cdp_target_id)
+            .ok_or_else(|| {
+                refuse(
+                    BrowserRefusalCode::BrowserTabNotFound,
+                    format!("tab {} no longer has a live CDP page target", tab.tab_id),
+                )
+            })?;
+        if let Some(bound_window_id) = record.cdp_window_id {
+            if live.cdp_window_id != Some(bound_window_id) {
+                return Err(refuse(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    "the tab moved to a different browser window since binding",
+                ));
+            }
+            let geometry_matches = live
+                .bounds
+                .is_some_and(|bounds| bounds.approx_eq(&native.bounds, BOUNDS_TOLERANCE_PX));
+            let correlation_still_exact = if geometry_matches {
+                true
+            } else {
+                let only_native_window = self
+                    .platform
+                    .is_only_exact_native_window(record.pid, record.window_id)
+                    .await?;
+                cardinality_exact_candidate(
+                    &native.title,
+                    native.title_shape,
+                    &candidates,
+                    only_native_window,
+                )
+                .is_some_and(|candidate| candidate.cdp_window_id == Some(bound_window_id))
+            };
+            if !correlation_still_exact {
+                let loss = diagnose_correlation_loss(
+                    native,
+                    Some(bound_window_id),
+                    live.bounds,
+                    &candidates,
+                    BOUNDS_TOLERANCE_PX,
+                );
+                return Err(refuse(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!(
+                        "CDP window no longer has an exact geometry or singleton-cardinality \
+                         correlation with the native window — refusing to mutate it: {}",
+                        loss.hint
+                    ),
+                )
+                .with_detail(json!({
+                    "cause": loss.cause,
+                    "native_bounds": native.bounds,
+                    "browser_window_bounds": live.bounds,
+                })));
+            }
+        } else if candidates.len() != 1
+            || live.cdp_window_id.is_some()
+            || self
+                .platform
+                .is_only_exact_native_window(record.pid, record.window_id)
+                .await?
+                != Some(true)
+        {
+            return Err(refuse(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "the embedded browser is no longer provably single-page and single-window",
+            ));
+        }
+        Ok(())
     }
 
     /// The URL of the tab's live top-level document.
@@ -1742,6 +1804,176 @@ impl BrowserEngine {
             .await?;
         let live_origin = protected_live_origin_scope(&live_url)?;
         Ok((validated, live_origin))
+    }
+
+    /// Open a tab for the caller. By default the browser does not show it
+    /// anywhere: it has the person's sign-ins, but no place in a window, so
+    /// nothing in it can come to the front. `in_window` puts it, inactive,
+    /// among the tabs of the bound window instead. Returns the tab id and
+    /// whether it is hidden.
+    pub(crate) async fn open_tab(
+        &self,
+        session: &str,
+        validated: &ValidatedTab,
+        url: &str,
+        in_window: bool,
+    ) -> Result<(String, bool), BrowserRefusal> {
+        let record = &validated.record;
+        let conn = &validated.conn;
+        let mut request = json!({ "url": "about:blank", "background": true });
+        if !in_window {
+            request["hidden"] = json!(true);
+        }
+        let created = conn
+            .call(None, "Target.createTarget", request)
+            .await
+            .map_err(|e| route_err("the browser did not open a new tab", e))?;
+        let cdp_target_id = created["targetId"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                refuse(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    "the browser returned no id for the new tab",
+                )
+            })?;
+        let placed = conn
+            .call(
+                None,
+                "Browser.getWindowForTarget",
+                json!({ "targetId": cdp_target_id }),
+            )
+            .await;
+        // A browser that does not know hidden tabs opens an ordinary one.
+        let hidden = placed.as_ref().is_err_and(is_window_not_found);
+        let window = placed.ok().and_then(|window| window["windowId"].as_i64());
+        // Never leave a stray tab behind in a window nobody asked for.
+        if !hidden && (window.is_none() || window != record.cdp_window_id) {
+            let _ = conn
+                .call(
+                    None,
+                    "Target.closeTarget",
+                    json!({ "targetId": cdp_target_id }),
+                )
+                .await;
+            return Err(refuse(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "the browser put the new tab in another window, so it was closed again; \
+                 bind that window or bring the intended one forward in the browser",
+            )
+            .with_detail(json!({ "reason": "new_tab_window_mismatch" })));
+        }
+        self.opened_tabs.lock().unwrap().insert(
+            cdp_target_id.clone(),
+            OpenedTab {
+                session: session.to_owned(),
+                hidden,
+                conn: Arc::downgrade(conn),
+            },
+        );
+        let cdp_session = self.attach(conn, &cdp_target_id).await?;
+        if hidden {
+            // Without a window it has no size of its own, and is not focused.
+            let size = json!({
+                "width": HIDDEN_TAB_SIZE.0, "height": HIDDEN_TAB_SIZE.1,
+                "deviceScaleFactor": 1, "mobile": false
+            });
+            for (method, params) in [
+                ("Emulation.setDeviceMetricsOverride", size),
+                (
+                    "Emulation.setFocusEmulationEnabled",
+                    json!({ "enabled": true }),
+                ),
+            ] {
+                conn.call(Some(&cdp_session), method, params)
+                    .await
+                    .map_err(|e| route_err("the new tab could not be set up", e))?;
+            }
+        }
+        let tab_id = self.store.mint_tab_id();
+        conn.remember_tab_session(&tab_id, &cdp_session);
+        let tab = TabRecord {
+            tab_id: tab_id.clone(),
+            cdp_target_id,
+            title: String::new(),
+            url: url.to_owned(),
+            active: Some(false),
+            generation: record.generation,
+            hidden,
+        };
+        self.store.add_tab(session, &record.target_id, tab)?;
+        if url != "about:blank" {
+            conn.call(Some(&cdp_session), "Page.navigate", json!({ "url": url }))
+                .await
+                .map_err(|e| route_err("the new tab is open, but did not navigate", e))?;
+        }
+        Ok((tab_id, hidden))
+    }
+
+    /// A hidden tab cannot open windows. What its page wanted to open becomes
+    /// a hidden tab as well: `(tab id, address)` of each.
+    pub(crate) async fn adopt_popups(
+        &self,
+        session: &str,
+        validated: &ValidatedTab,
+    ) -> Vec<(String, String)> {
+        let mut adopted = Vec::new();
+        if validated.tab.hidden {
+            let wanted = validated
+                .conn
+                .browser_state()
+                .take_popups(&validated.tab.cdp_target_id);
+            for url in wanted {
+                if let Ok((tab_id, _)) = self.open_tab(session, validated, &url, false).await {
+                    adopted.push((tab_id, url));
+                }
+            }
+        }
+        adopted
+    }
+
+    /// Close a tab this driver opened. Any other tab is the person's.
+    pub(crate) async fn close_opened_tab(
+        &self,
+        validated: &ValidatedTab,
+    ) -> Result<(), BrowserRefusal> {
+        let cdp_target_id = &validated.tab.cdp_target_id;
+        if !self.opened_tabs.lock().unwrap().contains_key(cdp_target_id) {
+            return Err(refuse(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "only a tab opened through this driver can be closed; this one is the user's",
+            ));
+        }
+        validated
+            .conn
+            .call(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": cdp_target_id }),
+            )
+            .await
+            .map_err(|e| route_err("the tab did not close", e))?;
+        self.opened_tabs.lock().unwrap().remove(cdp_target_id);
+        self.store
+            .remove_tab(&validated.record.target_id, &validated.tab.tab_id);
+        Ok(())
+    }
+
+    /// The hidden tabs of an ended session. Nobody could see or close them.
+    fn take_hidden_tabs(&self, session: &str) -> Vec<(Arc<CdpConnection>, String)> {
+        let mut opened = self.opened_tabs.lock().unwrap();
+        let ended: Vec<_> = opened
+            .iter()
+            .filter(|(_, tab)| tab.session == session)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ended
+            .into_iter()
+            .filter_map(|id| {
+                let tab = opened.remove(&id)?;
+                Some((tab.conn.upgrade().filter(|_| tab.hidden)?, id))
+            })
+            .collect()
     }
 
     /// Serialize the full revalidate-dispatch-verify interval by the real CDP

@@ -17,7 +17,7 @@ use cua_driver_sdk::ToolResult;
 use request::Step;
 pub(super) use request::{tool, Request};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 use tokio::time::timeout;
 
 #[derive(Default)]
@@ -35,6 +35,8 @@ struct Host<'a> {
     desktop: &'a Desktop,
     log: &'a mut Journal,
     dirty_tabs: bool,
+    // What pages opened during this call: (tab id, address).
+    popups: Mutex<Vec<(String, String)>>,
 }
 
 pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, log: &mut Journal) {
@@ -43,6 +45,7 @@ pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, lo
         desktop,
         log,
         dirty_tabs: false,
+        popups: Mutex::default(),
     };
     if let Err(error) = host.attach().await {
         host.fail("attach", None, error);
@@ -56,6 +59,13 @@ pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, lo
         .observe_turn(request.query.as_deref(), request.capture)
         .await
     {
+        // The tab or the browser is gone. Start afresh with the next call.
+        if matches!(
+            error_code(&error),
+            Some("browser_binding_stale" | "browser_tab_not_found" | "browser_consent_required")
+        ) {
+            host.live.browser.detach();
+        }
         host.fail("observe", None, error);
     }
 }
@@ -94,8 +104,15 @@ impl Host<'_> {
     }
 
     async fn observe_turn(&mut self, query: Option<&str>, capture: Option<Capture>) -> Result<()> {
-        if self.dirty_tabs {
+        if self.tabs_may_differ() {
             self.refresh_tabs().await?;
+        }
+        if !self.binding()?.pinned() {
+            let header = self.tab_header()?;
+            self.log.push(format!(
+                "{header}\nYou have no tab yet: these are the user's. Open one of your own with an open step."
+            ));
+            return Ok(());
         }
         let view = self.observe(query).await?;
         self.log.push(view);
@@ -116,8 +133,38 @@ impl Host<'_> {
             self.live.clear_native().await;
             self.live.state = State::Idle;
         }
+        // Until the agent has a tab, the shown one is simply the one the
+        // person has in front of them.
+        ensure!(
+            self.binding()?.pinned() || !matches!(step, Step::Eval { .. } | Step::Cdp { .. }),
+            "This tab is the user's. Open one of your own first with {{open: address}}, or name this one with tab if the user asked you to work in it."
+        );
         self.dirty_tabs |= !matches!(step, Step::Tab { .. });
         match step {
+            Step::Open { open, in_window } => {
+                let receipt = self
+                    .cdp_receipt(
+                        "Target.createTarget",
+                        json!({"url":open, "in_window":in_window}),
+                    )
+                    .await?;
+                let id = self.adopt_tab(&receipt, &open).await?;
+                self.settle().await;
+                Ok(Value::String(id))
+            }
+            Step::Show { show } => {
+                self.select_tab(&show).await?;
+                let id = self.show().await?;
+                Ok(json!(format!("{id} is in front of the user")))
+            }
+            Step::Close { close } => {
+                self.select_tab(&close).await?;
+                self.cdp_receipt("Target.closeTarget", json!({})).await?;
+                Ok(match self.drop_tab()? {
+                    Some(id) => json!(format!("closed. Back in {id}")),
+                    None => json!("closed"),
+                })
+            }
             Step::Tab { tab } => {
                 self.select_tab(&tab).await?;
                 Ok(Value::String(tab))
@@ -136,6 +183,48 @@ impl Host<'_> {
                 } else {
                     Ok(result)
                 }
+            }
+        }
+    }
+
+    /// The one deliberate way to the front, for when the person asked to see
+    /// the page or takes over a step in it.
+    async fn show(&mut self) -> Result<String> {
+        if self.binding()?.tab()?.hidden {
+            // It has no place in a window. Load its page in a tab that does.
+            let url = self.eval("location.href").await?;
+            let hidden = self.binding()?.tab_id.clone();
+            self.refresh_tabs().await?;
+            let receipt = self
+                .cdp_receipt("Target.createTarget", json!({"url":url, "in_window":true}))
+                .await?;
+            let shown = self.adopt_tab(&receipt, string(&url)?).await?;
+            self.select_tab(&hidden).await?;
+            self.cdp_receipt("Target.closeTarget", json!({})).await?;
+            self.drop_tab()?;
+            self.select_tab(&shown).await?;
+        }
+        let binding = self.binding()?;
+        let mut args = binding.args()?;
+        args["method"] = json!("Page.bringToFront");
+        args["delivery_mode"] = json!("foreground");
+        self.page_call("browser_cdp", args).await?;
+        let window = json!({"pid":binding.driver.target.pid,"window_id":binding.window_id});
+        self.page_call("bring_to_front", window).await?;
+        Ok(self.binding()?.tab_id.clone())
+    }
+
+    /// A new tab starts out empty. Give its page a moment, so that the view
+    /// after the step shows the page and not a blank tab.
+    async fn settle(&self) {
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let ready = self.eval("location.href + ' ' + document.readyState").await;
+            if ready.is_ok_and(|v| {
+                v.as_str()
+                    .is_some_and(|s| !s.starts_with("about:blank") && !s.ends_with(" loading"))
+            }) {
+                return;
             }
         }
     }

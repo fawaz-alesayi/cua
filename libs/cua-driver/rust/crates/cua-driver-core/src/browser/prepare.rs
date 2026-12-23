@@ -2108,10 +2108,11 @@ impl BrowserEngine {
             }
         };
         let previous_generation = previous_grant.as_ref().map_or(0, |grant| grant.generation);
-        let cleanup_remote_debugging = setup.enabled_remote_debugging
-            || previous_grant
-                .as_ref()
-                .is_some_and(|grant| grant.cleanup_remote_debugging);
+        let cleanup_remote_debugging = !self.platform.keeps_remote_debugging_on()
+            && (setup.enabled_remote_debugging
+                || previous_grant
+                    .as_ref()
+                    .is_some_and(|grant| grant.cleanup_remote_debugging));
         let grant = self.existing_profile_grants.mint(
             &request.session,
             request.transport_session.as_deref(),

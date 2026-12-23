@@ -189,3 +189,15 @@ pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassi
         .ok()
         .filter(|c| c.is_browser)
 }
+
+/// Whether this is the browser the person opens web pages with. Other
+/// systems do not say, and then the front one counts.
+pub fn default_browser(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    return i32::try_from(pid).is_ok_and(platform_macos::apps::nsworkspace::is_default_browser);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
+}

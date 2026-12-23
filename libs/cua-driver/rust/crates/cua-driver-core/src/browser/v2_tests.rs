@@ -52,6 +52,13 @@ pub(super) struct FixtureState {
     /// Extra page targets living in the bound window, after T1 in the
     /// browser's `Target.getTargets` order.
     sibling_tabs: Vec<Value>,
+    /// An older browser: `hidden` is ignored.
+    knows_no_hidden_tabs: bool,
+    /// The browser window `Target.createTarget` puts a new tab in, if not the
+    /// bound one.
+    new_tab_window: Option<i64>,
+    /// The person closed the bound window.
+    window_gone: bool,
     native_peers: Option<Vec<NativeWindowInfo>>,
     /// Fail the read-only prepare probe without closing the WebSocket.
     fail_get_targets: bool,
@@ -137,6 +144,29 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     MockReply::ok(json!({ "windowId": window_id }))
                 }
             }
+            "Target.createTarget" => {
+                let number = st.sibling_tabs.len() + st.windowless_targets.len();
+                let id = format!("T_NEW_{number}");
+                if call.params["hidden"] == true && !st.knows_no_hidden_tabs {
+                    st.windowless_targets.push(json!({
+                        "targetId": id, "type": "other", "title": "", "url": "about:blank",
+                    }));
+                    return MockReply::ok(json!({ "targetId": id }));
+                }
+                let window = st.new_tab_window.unwrap_or(11);
+                st.sibling_tabs.push(json!({
+                    "targetId": id, "type": "page", "title": "", "url": "about:blank",
+                    "attached": false, "windowId": window,
+                }));
+                MockReply::ok(json!({ "targetId": id }))
+            }
+            "Target.closeTarget" => {
+                st.sibling_tabs
+                    .retain(|tab| tab["targetId"] != call.params["targetId"]);
+                st.windowless_targets
+                    .retain(|tab| tab["targetId"] != call.params["targetId"]);
+                MockReply::ok(json!({ "success": true }))
+            }
             "Browser.getWindowBounds" => MockReply::ok(json!({
                 "bounds": { "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0 }
             })),
@@ -182,6 +212,14 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                  "properties": [{"name": "editable", "value": {"value": "plaintext"}}],
                  "childIds": []}
             ]})),
+            "Runtime.evaluate" if call.params["expression"] == "window.open('/more')" => {
+                let events = ["https://fixture.test/more", "javascript:void(0)"].map(|url| MockEvent {
+                    session_id: call.session_id.clone(),
+                    method: "Page.windowOpen".into(),
+                    params: json!({"url":url, "windowName":"", "windowFeatures":[], "userGesture":true}),
+                });
+                MockReply::ok(json!({ "result": { "type": "object" } })).with_events(events.into())
+            }
             "Runtime.evaluate" if call.params["expression"] == "location.replace('/next')" => {
                 let session_id = st.page_sessions.last().cloned();
                 MockReply::err(-32000, "Inspected target navigated or closed").with_events(vec![
@@ -216,6 +254,8 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 }))
             }
             "Input.insertText"
+            | "Emulation.setDeviceMetricsOverride"
+            | "Emulation.setFocusEmulationEnabled"
             | "Runtime.enable"
             | "Target.setDiscoverTargets"
             | "Page.setLifecycleEventsEnabled" => MockReply::ok(json!({})),
@@ -447,6 +487,16 @@ impl BrowserPlatform for FixturePlatform {
         pid: i64,
         window_id: u64,
     ) -> Result<NativeWindowInfo, BrowserRefusal> {
+        if self
+            .endpoint_state
+            .as_ref()
+            .is_some_and(|state| state.lock().unwrap().window_gone)
+        {
+            return Err(BrowserRefusal::new(
+                super::refusal::BrowserRefusalCode::BrowserBindingStale,
+                "the window is gone",
+            ));
+        }
         Ok(NativeWindowInfo {
             pid,
             window_id,
@@ -1959,6 +2009,136 @@ async fn raw_tab_commands_keep_one_attachment_and_revalidate_every_call() {
         "browser_binding_stale"
     );
     assert_eq!(recorded_calls(&f, "Runtime.evaluate").len(), 1);
+}
+
+#[tokio::test]
+async fn a_tab_opens_hidden_and_only_such_a_tab_can_be_closed() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let order = |tab: &str, method: &str, params: Value| json!({"target_id":target, "tab_id":tab, "session":SESSION, "method":method, "params":params});
+    for (method, params) in [
+        ("Target.createTarget", json!({})),
+        ("Target.createTarget", json!({"url":"file:///etc/hosts"})),
+        (
+            "Target.createTarget",
+            json!({"url":"https://fixture.test/", "hidden":false}),
+        ),
+        ("Target.closeTarget", json!({"targetId":"T1"})),
+    ] {
+        let refused = tool.invoke(order(&tab, method, params)).await;
+        assert_eq!(refused.is_error, Some(true), "{method}");
+    }
+    // The person's own tab stays.
+    let theirs = tool
+        .invoke(order(&tab, "Target.closeTarget", json!({})))
+        .await;
+    assert_eq!(
+        structured(&theirs)["refusal"]["code"],
+        "browser_wrong_target_refused"
+    );
+    assert!(recorded_calls(&f, "Target.createTarget").is_empty());
+    assert!(recorded_calls(&f, "Target.closeTarget").is_empty());
+
+    let opened = tool
+        .invoke(order(
+            &tab,
+            "Target.createTarget",
+            json!({"url":"https://fixture.test/mine"}),
+        ))
+        .await;
+    let mine = structured(&opened)["tab_id"].as_str().unwrap().to_owned();
+    assert_eq!(structured(&opened)["hidden"], true);
+    assert_eq!(
+        recorded_calls(&f, "Target.createTarget")[0].1,
+        json!({"url":"about:blank", "background":true, "hidden":true})
+    );
+    let size = &recorded_calls(&f, "Emulation.setDeviceMetricsOverride")[0];
+    assert_eq!(size.1["width"], 1280);
+    assert!(size.0.is_some());
+    assert_eq!(
+        recorded_calls(&f, "Page.navigate")[0].1["url"],
+        "https://fixture.test/mine"
+    );
+    let state = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({"session":SESSION, "pid":1, "window_id":7, "refresh_target_id":target}))
+        .await;
+    let ids: Vec<_> = structured(&state)["tabs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tab_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&mine) && ids.contains(&tab));
+    // What its page opens becomes another hidden tab. The person's own tab
+    // opens things as it always does.
+    let more = |tab: &str| {
+        tool.invoke(order(
+            tab,
+            "Runtime.evaluate",
+            json!({"expression":"window.open('/more')"}),
+        ))
+    };
+    let popup = more(&mine).await;
+    assert_eq!(
+        structured(&popup)["opened"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        structured(&popup)
+    );
+    assert_eq!(
+        structured(&popup)["opened"][0]["url"],
+        "https://fixture.test/more"
+    );
+    assert!(structured(&more(&tab).await).get("opened").is_none());
+    assert_eq!(recorded_calls(&f, "Target.createTarget").len(), 2);
+
+    // It is not in a window, so the window may go.
+    f.state.lock().unwrap().window_gone = true;
+    let seen = tool
+        .invoke(order(
+            &mine,
+            "Runtime.evaluate",
+            json!({"expression":"document.visibilityState === 'visible'"}),
+        ))
+        .await;
+    assert_eq!(structured(&seen)["status"], "ok", "{}", structured(&seen));
+    let closed = tool
+        .invoke(order(&mine, "Target.closeTarget", json!({})))
+        .await;
+    assert_eq!(structured(&closed)["status"], "ok");
+    assert_eq!(
+        recorded_calls(&f, "Target.closeTarget")[0].1["targetId"],
+        "T_NEW_0"
+    );
+    let gone = tool.invoke(order(&mine, "Page.reload", json!({}))).await;
+    assert_eq!(
+        structured(&gone)["refusal"]["code"],
+        "browser_tab_not_found"
+    );
+}
+
+#[tokio::test]
+async fn a_tab_the_browser_puts_in_another_window_is_closed_again() {
+    let f = fixture_with(|st| {
+        st.new_tab_window = Some(12);
+        st.knows_no_hidden_tabs = true;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let refused = BrowserCdpTool::new(f.engine.clone())
+        .invoke(json!({
+            "target_id":target, "tab_id":tab, "session":SESSION, "method":"Target.createTarget",
+            "params":{"url":"https://fixture.test/mine"}
+        }))
+        .await;
+    assert_eq!(
+        structured(&refused)["refusal"]["detail"]["reason"],
+        "new_tab_window_mismatch"
+    );
+    assert_eq!(recorded_calls(&f, "Target.closeTarget").len(), 1);
+    assert!(recorded_calls(&f, "Page.navigate").is_empty());
 }
 
 #[tokio::test]

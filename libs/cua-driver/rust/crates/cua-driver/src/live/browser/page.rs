@@ -33,6 +33,15 @@ fn truncate(text: &str, max: usize) -> String {
     }
 }
 
+pub(super) fn tab_line(tab: &binding::Tab) -> String {
+    format!(
+        "{} {} {}",
+        tab.id,
+        truncate(&tab.title, 40),
+        truncate(&tab.url, 70)
+    )
+}
+
 fn compact_delta(prev: &[String], next: &[String]) -> Option<String> {
     if prev == next {
         return Some("(no page changes)".into());
@@ -130,35 +139,37 @@ impl Host<'_> {
         args["params"] = params;
         args["delivery_mode"] = json!(self.delivery());
         let (data, _) = self.page_call("browser_cdp", args).await?;
+        for one in data["opened"].as_array().into_iter().flatten() {
+            if let (Some(tab_id), Some(url)) = (one["tab_id"].as_str(), one["url"].as_str()) {
+                let mut popups = self.popups.lock().unwrap();
+                popups.push((tab_id.to_owned(), url.to_owned()));
+            }
+        }
         Ok(data)
     }
 
-    fn tab_header(&self) -> Result<String> {
+    pub(super) fn tab_header(&self) -> Result<String> {
         let binding = self.binding()?;
-        let mut parts = vec![format!("*{}", binding.tab_id)];
-        for tab in binding
-            .tabs
-            .iter()
-            .filter(|t| t.id != binding.tab_id)
-            .take(11)
-        {
-            parts.push(format!(
-                "{} {} {}",
-                tab.id,
-                truncate(&tab.title, 40),
-                truncate(&tab.url, 70)
-            ));
+        if !binding.pinned() {
+            let mut parts: Vec<_> = binding.tabs.iter().take(12).map(tab_line).collect();
+            if binding.tabs.len() > parts.len() {
+                parts.push(format!("+{} more", binding.tabs.len() - parts.len()));
+            }
+            return Ok(format!("Tabs: {}", parts.join(" | ")));
         }
-        if binding.tabs.len() > parts.len() {
-            parts.push(format!("+{} more", binding.tabs.len() - parts.len()));
+        // What the person has open is not the agent's business once it has a
+        // tab, and would only fill up every answer.
+        let mut parts = vec![format!("*{}", binding.tab_id)];
+        let others = binding.tabs.iter().filter(|t| t.id != binding.tab_id);
+        let (theirs, own): (Vec<_>, Vec<_>) = others.partition(|t| binding.theirs.contains(&t.id));
+        parts.extend(own.into_iter().take(11).map(tab_line));
+        if !theirs.is_empty() {
+            parts.push(format!("+{} of the user's", theirs.len()));
         }
         Ok(format!("Tabs: {}", parts.join(" | ")))
     }
 
     pub(super) async fn observe(&mut self, query: Option<&str>) -> Result<String> {
-        let mut header = self.tab_header()?;
-        let binding = self.binding()?;
-        let tab = binding.tab()?;
         let expression = format!(
             "{VIEW}({})",
             serde_json::to_string(query.unwrap_or_default())?
@@ -173,6 +184,10 @@ impl Host<'_> {
             ),
         )
         .await;
+        self.adopt_popups()?;
+        let mut header = self.tab_header()?;
+        let binding = self.binding()?;
+        let tab = binding.tab()?;
         let receipt = match &eval {
             Ok(Ok(r)) => r,
             _ => &Value::Null,

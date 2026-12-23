@@ -26,6 +26,9 @@ pub struct TabRecord {
     /// page, so the public `active` field must be JSON null.
     pub active: Option<bool>,
     pub generation: u64,
+    /// Opened by the driver as a tab the browser does not show anywhere. It
+    /// is bound to the browser connection, not to a window.
+    pub hidden: bool,
 }
 
 /// One bound browser target: the full evidence set captured at bind
@@ -134,9 +137,44 @@ impl BrowserStore {
                 (tab.tab_id.clone(), tab)
             })
             .collect();
+        fresh.tabs.extend(
+            old_tabs
+                .into_values()
+                .filter(|tab| tab.hidden)
+                .map(|tab| (tab.tab_id.clone(), tab)),
+        );
         fresh.target_id = id.into();
         *prior = fresh;
         Ok(())
+    }
+
+    /// Add a tab to a live target.
+    pub fn add_tab(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab: TabRecord,
+    ) -> Result<(), BrowserRefusal> {
+        let mut sessions = self.inner.lock().unwrap();
+        let target = sessions
+            .get_mut(session)
+            .and_then(|s| s.targets.get_mut(target_id))
+            .ok_or_else(|| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserBindingStale,
+                    "the browser binding changed; bind the window again",
+                )
+            })?;
+        target.tabs.insert(tab.tab_id.clone(), tab);
+        Ok(())
+    }
+
+    pub fn remove_tab(&self, target_id: &str, tab_id: &str) {
+        for session in self.inner.lock().unwrap().values_mut() {
+            if let Some(target) = session.targets.get_mut(target_id) {
+                target.tabs.shift_remove(tab_id);
+            }
+        }
     }
 
     /// Mint a fresh tab id.
@@ -241,6 +279,7 @@ mod tests {
         target.tabs.insert(
             tab_id.clone(),
             TabRecord {
+                hidden: false,
                 tab_id: tab_id.clone(),
                 cdp_target_id: "CDP1".into(),
                 title: "Example".into(),

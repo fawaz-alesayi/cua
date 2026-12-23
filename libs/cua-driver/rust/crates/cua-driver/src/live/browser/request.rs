@@ -25,6 +25,17 @@ pub(super) enum Step {
     Tab {
         tab: String,
     },
+    Open {
+        open: String,
+        #[serde(default)]
+        in_window: bool,
+    },
+    Close {
+        close: String,
+    },
+    Show {
+        show: String,
+    },
 }
 
 impl Step {
@@ -33,12 +44,15 @@ impl Step {
             Self::Cdp { .. } => "cdp",
             Self::Eval { .. } => "eval",
             Self::Tab { .. } => "tab",
+            Self::Open { .. } => "open",
+            Self::Close { .. } => "close",
+            Self::Show { .. } => "show",
         }
     }
 
     fn parse(value: &Value) -> Result<Self> {
         let step: Self = serde_json::from_value(value.clone())
-            .context("expected one of {cdp, params?}, {eval}, {tab}")?;
+            .context("expected one of {open}, {eval}, {cdp, params?}, {tab}, {close}, {show}")?;
         match &step {
             Self::Cdp { cdp, .. } => ensure!(
                 cdp.split_once('.')
@@ -49,7 +63,15 @@ impl Step {
                 !eval.trim().is_empty() && eval.len() <= MAX_CODE,
                 "eval requires 1 to {MAX_CODE} bytes of JavaScript"
             ),
-            Self::Tab { tab } => ensure!(!tab.trim().is_empty(), "expected a tab id"),
+            Self::Tab { tab } | Self::Close { close: tab } | Self::Show { show: tab } => {
+                ensure!(!tab.trim().is_empty(), "expected a tab id")
+            }
+            Self::Open { open, .. } => ensure!(
+                ["http://", "https://", "about:blank"]
+                    .iter()
+                    .any(|start| open.starts_with(start)),
+                "open needs an http:// or https:// address"
+            ),
         }
         Ok(step)
     }
@@ -134,13 +156,16 @@ pub(in crate::live) fn tool() -> Value {
     let step = |key: &str, properties: Value| json!({"type":"object","properties":properties,"required":[key],"additionalProperties":false});
     json!({
         "name":"browser",
-        "description":"{} attaches to the selected or front browser and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, tab by id.",
+        "description":"Works in the user's own browser with their sign-ins, unseen in the background, and shows CSS controls @(x,y), text and changes. Start with an open step: it gives you a hidden tab of your own with that address, and later calls stay on it. What the page opens in a new tab becomes a hidden tab of yours too. The other tabs are the user's: they are only touched after naming one with tab. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: open URL (in_window:true for a visible background tab, only if a pop-up has to report back to the page), eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, tab by id, close by id (only tabs you opened; do it when you are done), show by id (loads the page in a visible tab at the front of the user's screen: only when they ask to see it, or agreed to do something in it themselves, such as a CAPTCHA).",
         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
             "steps":{"type":"array","minItems":1,"maxItems":MAX_STEPS,"items":{"oneOf":[
                 step("cdp", json!({"cdp":{"type":"string","minLength":3},"params":{"type":"object"}})),
                 step("eval", json!({"eval":{"type":"string","minLength":1,"maxLength":MAX_CODE}})),
-                step("tab", json!({"tab":tab}))
+                step("tab", json!({"tab":tab})),
+                step("open", json!({"open":{"type":"string","minLength":1},"in_window":{"type":"boolean"}})),
+                step("close", json!({"close":tab})),
+                step("show", json!({"show":tab}))
             ]}},
             "tab":tab,
             "query":{"type":"string","minLength":1,"maxLength":256},
@@ -163,6 +188,7 @@ mod tests {
             json!({"steps":[{"eval":"1"},{"cdp":"Page.reload"},{"tab":"t1"}], "tab":"t1", "query":"Save | Next"}),
             json!({"steps":vec![json!({"eval":"1"});20]}),
             json!({"image":true, "format":"jpeg", "quality":95, "max_width":800}),
+            json!({"steps":[{"open":"https://example.com"},{"open":"https://example.com","in_window":true},{"eval":"1"},{"close":"t2"}]}),
         ] {
             assert!(Request::parse(&args).is_ok(), "{args}");
         }
@@ -192,6 +218,10 @@ mod tests {
             json!({"eval":"é".repeat(MAX_CODE/2+1)}),
             json!({"eval":"x","tab":"y"}),
             json!({"tab":""}),
+            json!({"close":" "}),
+            json!({"show":true}),
+            json!({"open":"example.com"}),
+            json!({"open":"file:///etc/hosts"}),
             json!({"sleep_ms":100}),
             json!({"eval":"x","params":{}}),
         ] {

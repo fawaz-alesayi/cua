@@ -38,7 +38,12 @@ struct Page {
     context: Option<i64>,
     nav_epoch: u64,
     deadline: Option<Instant>,
+    /// Addresses the page wanted to open in tabs of their own.
+    popups: Vec<String>,
 }
+
+/// More than this at once is a page misbehaving.
+const MAX_POPUPS: usize = 5;
 
 impl Page {
     fn started(&mut self) {
@@ -85,6 +90,14 @@ impl Page {
             }
             "Page.frameStoppedLoading" if main => self.deadline = None,
             "Page.domContentEventFired" => self.deadline = None,
+            "Page.windowOpen" => {
+                if let Some(url) = p["url"].as_str().filter(|u| u.starts_with("http")) {
+                    if self.popups.len() < MAX_POPUPS {
+                        self.popups.push(url.to_owned());
+                    }
+                }
+                return false;
+            }
             "Runtime.executionContextCreated" => {
                 let ctx = &p["context"];
                 if ctx["auxData"]["isDefault"] == true && ctx["auxData"]["frameId"] == self.frame {
@@ -211,6 +224,17 @@ impl BrowserState {
             _ => {}
         }
         self.changed.notify_waiters();
+    }
+
+    /// What the page wanted to open since the last call.
+    pub fn take_popups(&self, target: &str) -> Vec<String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .pages
+            .get_mut(target)
+            .map(|page| std::mem::take(&mut page.popups))
+            .unwrap_or_default()
     }
 
     pub fn dialog(&self, target: &str) -> Option<CdpDialogState> {

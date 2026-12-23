@@ -427,6 +427,14 @@ pub trait BrowserPlatform: Send + Sync {
         None
     }
 
+    /// Whether the browser's remote-debugging setting stays on once a setup
+    /// turned it on. Turning it off means opening the browser's settings page
+    /// again after every session, which can bring the browser forward. The
+    /// browser still asks before it lets any program connect.
+    fn keeps_remote_debugging_on(&self) -> bool {
+        false
+    }
+
     /// Guard a background existing-profile attachment that
     /// [`Self::existing_profile_attach_background_limitation`] would refuse,
     /// when the platform can keep it out of the user's way: while the returned
@@ -686,6 +694,10 @@ mod tests {
                     "only consulted when an attach background limitation is declared",
                 ),
                 (
+                    "keeps_remote_debugging_on",
+                    "turning the setting back off does not bring the browser forward here",
+                ),
+                (
                     "watch_browser_foreground",
                     "not implemented: a foreground attachment leaves the browser in front",
                 ),
@@ -734,6 +746,10 @@ mod tests {
                 (
                     "guard_background_attach",
                     "only consulted when an attach background limitation is declared",
+                ),
+                (
+                    "keeps_remote_debugging_on",
+                    "turning the setting back off does not bring the browser forward here",
                 ),
                 (
                     "watch_browser_foreground",

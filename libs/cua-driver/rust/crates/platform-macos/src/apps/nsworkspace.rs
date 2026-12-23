@@ -58,6 +58,22 @@ use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, N
 
 use super::launch_helper::LaunchRequest;
 
+/// Whether `pid` is the app the person chose to open web pages with.
+pub fn is_default_browser(pid: i32) -> bool {
+    unsafe {
+        let Some(page) = NSURL::URLWithString(&NSString::from_str("https://example.com/")) else {
+            return false;
+        };
+        let chosen = NSWorkspace::sharedWorkspace()
+            .URLForApplicationToOpenURL(&page)
+            .and_then(|url| url.path());
+        let running = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .and_then(|app| app.bundleURL())
+            .and_then(|url| url.path());
+        chosen.is_some() && chosen == running
+    }
+}
+
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
 const fn fourcc(s: &[u8; 4]) -> u32 {
