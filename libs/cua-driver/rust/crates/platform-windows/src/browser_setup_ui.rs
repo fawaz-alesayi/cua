@@ -316,6 +316,7 @@ fn confirm_setup_navigation(
 
     let target = HWND(hwnd as *mut _);
     let prior = unsafe { GetForegroundWindow() };
+    let _allowed = crate::browser_attach_focus::allow_browser_in_front();
     let navigation = (|| {
         let (fronted, injected) = force_setup_foreground(target);
         *injected_global_input |= injected;

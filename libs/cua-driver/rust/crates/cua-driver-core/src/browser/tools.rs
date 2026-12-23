@@ -622,8 +622,9 @@ impl BrowserCdpTool {
                 Target.createTarget with params.url opens a tab of the caller's own and returns \
                 its tab_id. It has the browser's sign-ins, but the browser does not show it \
                 anywhere; with params.in_window it is an inactive tab of the bound window. \
-                Target.closeTarget closes the given tab if it was opened that way. What a \
-                page opens from a hidden tab is listed in opened."
+                Target.closeTarget closes the given tab if it was opened that way, and \
+                Target.activateTarget with foreground delivery shows it to the person if it has \
+                a window. What a page opens from a hidden tab is listed in opened."
                 .into(),
             input_schema: json!({
                 "type": "object",
@@ -647,10 +648,13 @@ impl BrowserCdpTool {
     }
 }
 
-/// The two tab commands the driver carries out itself instead of passing the
+/// The tab commands the driver carries out itself instead of passing the
 /// caller's parameters to the browser.
 fn is_tab_lifecycle(method: &str) -> bool {
-    matches!(method, "Target.createTarget" | "Target.closeTarget")
+    matches!(
+        method,
+        "Target.createTarget" | "Target.closeTarget" | "Target.activateTarget"
+    )
 }
 
 fn validate_tab_command(method: &str, params: &Value) -> Result<(), String> {
@@ -836,6 +840,18 @@ impl Tool for BrowserCdpTool {
                 .to_tool_result();
         }
         if is_tab_lifecycle(&method) {
+            if method == "Target.activateTarget" {
+                if !foreground {
+                    return BrowserRefusal::new(
+                        BrowserRefusalCode::BackgroundUnavailable,
+                        "showing a tab brings it to the front; it needs foreground delivery",
+                    )
+                    .to_tool_result();
+                }
+                let shown = self.engine.reveal_tab(&validated);
+                return ToolResult::text("ok")
+                    .with_structured(json!({"status":"ok", "shown":shown}));
+            }
             let done = if method == "Target.closeTarget" {
                 self.engine
                     .close_opened_tab(&validated)
@@ -885,6 +901,18 @@ impl Tool for BrowserCdpTool {
             }
             None => &validated.cdp_session,
         };
+        // Windows and Linux stop drawing a page that no window shows, and a
+        // picture of it would wait forever. A screencast, however small, keeps
+        // the browser at it.
+        let keep_drawing = method == "Page.captureScreenshot"
+            && validated.tab.hidden
+            && !cfg!(target_os = "macos");
+        if keep_drawing {
+            let small = json!({"format":"jpeg", "quality":1, "maxWidth":16, "maxHeight":16, "everyNthFrame":1000});
+            let _ = conn
+                .call(Some(cdp_session), "Page.startScreencast", small)
+                .await;
+        }
         let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
         let result = if handling {
             conn.call(Some(cdp_session), &method, params).await
@@ -899,6 +927,11 @@ impl Tool for BrowserCdpTool {
                 Err(open) => return blocked(&open),
             }
         };
+        if keep_drawing {
+            let _ = conn
+                .call(Some(cdp_session), "Page.stopScreencast", json!({}))
+                .await;
+        }
         let interrupted = result
             .as_ref()
             .is_err_and(|e| e.is::<super::cdp_ws::ContextGone>());

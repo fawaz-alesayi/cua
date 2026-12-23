@@ -86,6 +86,48 @@ def attend(agent, more):
         child.wait(10)
     except (OSError, subprocess.TimeoutExpired):
         child.kill()
+    sweep()
+
+
+def sweep():
+    """Close the browser windows of drivers that ended without doing it. They
+    are out of sight, so nobody else could."""
+    user, kernel = ctypes.windll.user32, ctypes.windll.kernel32
+    user.GetPropW.restype = ctypes.c_void_p
+    user.GetPropW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+    user.IsWindow.argtypes = [ctypes.c_void_p]
+    whole = ctypes.c_void_p
+    user.SendMessageTimeoutW.argtypes = [
+        whole,
+        ctypes.c_uint,
+        whole,
+        whole,
+        *[ctypes.c_uint] * 2,
+        whole,
+    ]
+    kernel.OpenProcess.restype = ctypes.c_void_p
+    kernel.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def each(window, _):
+        if keeper := user.GetPropW(window, "CuaDriverKeeper"):
+            process = kernel.OpenProcess(0x00100000, False, keeper & 0xFFFFFFFF)  # SYNCHRONIZE
+            runs = bool(process) and kernel.WaitForSingleObject(process, 0) == 258  # still going
+            if process:
+                kernel.CloseHandle(process)
+            if not runs:
+                # Tab by tab: closing a window with several makes some browsers
+                # ask the person whether they mean it.
+                for _ in range(30):
+                    close_tab = 31 << 16  # WM_APPCOMMAND, APPCOMMAND_CLOSE
+                    user.SendMessageTimeoutW(window, 0x0319, window, close_tab, 2, 500, None)
+                    time.sleep(0.05)
+                    if not user.IsWindow(window):
+                        break
+        return True
+
+    user.EnumWindows(each, None)
 
 
 def reach():
@@ -141,7 +183,8 @@ def install(more):
     from xml.sax.saxutils import escape
 
     key()
-    user = "%s\\%s" % (os.environ["USERDOMAIN"], os.environ["USERNAME"])
+    # Over SSH the environment names the wrong domain.
+    user = subprocess.run(["whoami"], capture_output=True, text=True, check=True).stdout.strip()
     python = str(Path(sys.executable).with_name("pythonw.exe"))
     text = TASK.format(
         user=escape(user),

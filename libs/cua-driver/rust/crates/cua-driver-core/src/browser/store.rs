@@ -26,8 +26,8 @@ pub struct TabRecord {
     /// page, so the public `active` field must be JSON null.
     pub active: Option<bool>,
     pub generation: u64,
-    /// Opened by the driver as a tab the browser does not show anywhere. It
-    /// is bound to the browser connection, not to a window.
+    /// Opened by the driver where the person does not see it. It is bound to
+    /// the browser connection, not to a window of theirs.
     pub hidden: bool,
 }
 

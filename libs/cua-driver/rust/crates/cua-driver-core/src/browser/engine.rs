@@ -5,7 +5,7 @@
 //! before dispatching any CDP command. Session-local ids never select an
 //! unverified target, even when reusing a live connection.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 use indexmap::IndexMap;
@@ -22,7 +22,7 @@ use super::binding::{
 use super::cdp_ws::{CdpConnection, CdpPool};
 use super::grant::{Attachment, ExistingProfileGrant, ExistingProfileGrants, GrantLookup};
 use super::keyed_gates::KeyedGates;
-use super::platform::{BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform};
+use super::platform::{BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, OwnTabPlace};
 use super::prepare::{IsolatedLaunchBreaker, ManagedBrowsers};
 use super::reconnect::{ReconnectGates, ReconnectKey};
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
@@ -45,7 +45,13 @@ const HIDDEN_TAB_SIZE: (u32, u32) = (1280, 900);
 
 struct OpenedTab {
     session: String,
+    /// The person does not see it.
     hidden: bool,
+    /// The window made for it, where a tab needs one to be drawn.
+    window: Option<u64>,
+    /// Where the person's own window is. The browser opens its next window
+    /// where the last one closed.
+    theirs: Value,
     conn: Weak<CdpConnection>,
 }
 
@@ -350,6 +356,44 @@ fn is_window_not_found(error: &anyhow::Error) -> bool {
     message.contains("(-32000)") && message.contains("Browser window not found")
 }
 
+/// Close the tabs of a session that ended. A driver that serves one agent
+/// exits right after this, and must not leave a window behind that nobody can
+/// see, so this waits, if only for so long.
+fn close_ended_tabs(tabs: Vec<(Arc<CdpConnection>, String, OpenedTab)>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let several_threads = runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread;
+    let in_windows = tabs.iter().any(|(_, _, tab)| tab.window.is_some());
+    let closing = async move {
+        for (conn, id, tab) in tabs {
+            let _ = BrowserEngine::close_own_target(&conn, &id, &tab).await;
+        }
+    };
+    if in_windows && several_threads {
+        let limited = tokio::time::timeout(std::time::Duration::from_secs(3), closing);
+        let waiting = std::thread::spawn(move || {
+            let _entered = runtime.enter();
+            let _ = runtime.block_on(limited);
+        });
+        let _ = waiting.join();
+    } else {
+        runtime.spawn(closing);
+    }
+}
+
+/// Whether `window.open` was asked for a window with a size or place of its
+/// own. Anything else opens a tab.
+fn opens_a_window(features: &Value) -> bool {
+    features.as_array().into_iter().flatten().any(|feature| {
+        feature.as_str().is_some_and(|feature| {
+            ["width", "height", "left", "top", "popup"]
+                .iter()
+                .any(|own| feature.starts_with(own))
+        })
+    })
+}
+
 impl BrowserEngine {
     /// Create the engine and wire session-end cleanup for the
     /// capability store. Platform crates call this once and register
@@ -404,16 +448,8 @@ impl BrowserEngine {
                 let mut cleanup_errors = Vec::new();
                 if let Some(engine) = weak.upgrade() {
                     let hidden = engine.take_hidden_tabs(session_id);
-                    if let (false, Ok(runtime)) =
-                        (hidden.is_empty(), tokio::runtime::Handle::try_current())
-                    {
-                        runtime.spawn(async move {
-                            for (conn, id) in hidden {
-                                let _ = conn
-                                    .call(None, "Target.closeTarget", json!({ "targetId": id }))
-                                    .await;
-                            }
-                        });
+                    if !hidden.is_empty() {
+                        close_ended_tabs(hidden);
                     }
                     engine.store.remove_session(session_id);
                     engine.cleanup_prepared_session(session_id);
@@ -1820,9 +1856,30 @@ impl BrowserEngine {
     ) -> Result<(String, bool), BrowserRefusal> {
         let record = &validated.record;
         let conn = &validated.conn;
+        let place = if in_window {
+            OwnTabPlace::BoundWindow
+        } else {
+            self.platform.own_tab_place()
+        };
         let mut request = json!({ "url": "about:blank", "background": true });
-        if !in_window {
-            request["hidden"] = json!(true);
+        let mut before = HashSet::new();
+        let mut theirs = Value::Null;
+        match place {
+            OwnTabPlace::Nowhere => request["hidden"] = json!(true),
+            OwnTabPlace::WindowAt(left, top) => {
+                for (key, value) in [
+                    ("newWindow", json!(true)),
+                    ("left", json!(left)),
+                    ("top", json!(top)),
+                    ("width", json!(HIDDEN_TAB_SIZE.0)),
+                    ("height", json!(HIDDEN_TAB_SIZE.1)),
+                ] {
+                    request[key] = value;
+                }
+                before = self.platform.browser_windows(record.pid);
+                theirs = self.window_of(conn, &validated.tab.cdp_target_id).await["bounds"].take();
+            }
+            OwnTabPlace::BoundWindow => {}
         }
         let created = conn
             .call(None, "Target.createTarget", request)
@@ -1837,6 +1894,12 @@ impl BrowserEngine {
                     "the browser returned no id for the new tab",
                 )
             })?;
+        let mut own_window = None;
+        if let OwnTabPlace::WindowAt(left, top) = place {
+            own_window = self
+                .conceal_new_window(record.pid, &before, (left, top))
+                .await;
+        }
         let placed = conn
             .call(
                 None,
@@ -1845,7 +1908,8 @@ impl BrowserEngine {
             )
             .await;
         // A browser that does not know hidden tabs opens an ordinary one.
-        let hidden = placed.as_ref().is_err_and(is_window_not_found);
+        let windowless = placed.as_ref().is_err_and(is_window_not_found);
+        let hidden = windowless || own_window.is_some();
         let window = placed.ok().and_then(|window| window["windowId"].as_i64());
         // Never leave a stray tab behind in a window nobody asked for.
         if !hidden && (window.is_none() || window != record.cdp_window_id) {
@@ -1868,27 +1932,16 @@ impl BrowserEngine {
             OpenedTab {
                 session: session.to_owned(),
                 hidden,
+                window: own_window,
+                theirs,
                 conn: Arc::downgrade(conn),
             },
         );
-        let cdp_session = self.attach(conn, &cdp_target_id).await?;
-        if hidden {
-            // Without a window it has no size of its own, and is not focused.
-            let size = json!({
-                "width": HIDDEN_TAB_SIZE.0, "height": HIDDEN_TAB_SIZE.1,
-                "deviceScaleFactor": 1, "mobile": false
-            });
-            for (method, params) in [
-                ("Emulation.setDeviceMetricsOverride", size),
-                (
-                    "Emulation.setFocusEmulationEnabled",
-                    json!({ "enabled": true }),
-                ),
-            ] {
-                conn.call(Some(&cdp_session), method, params)
-                    .await
-                    .map_err(|e| route_err("the new tab could not be set up", e))?;
-            }
+        let cdp_session = self
+            .set_up_own_tab(conn, &cdp_target_id, hidden, windowless)
+            .await?;
+        if own_window.is_some() {
+            self.mind_popups(conn, record.pid, &cdp_target_id, &cdp_session);
         }
         let tab_id = self.store.mint_tab_id();
         conn.remember_tab_session(&tab_id, &cdp_session);
@@ -1910,26 +1963,270 @@ impl BrowserEngine {
         Ok((tab_id, hidden))
     }
 
-    /// A hidden tab cannot open windows. What its page wanted to open becomes
-    /// a hidden tab as well: `(tab id, address)` of each.
+    async fn window_of(&self, conn: &CdpConnection, cdp_target_id: &str) -> Value {
+        conn.call(
+            None,
+            "Browser.getWindowForTarget",
+            json!({ "targetId": cdp_target_id }),
+        )
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Attach to a tab the driver opened, and let its page run as if somebody
+    /// looked at it. Returns the CDP session.
+    async fn set_up_own_tab(
+        &self,
+        conn: &CdpConnection,
+        cdp_target_id: &str,
+        hidden: bool,
+        windowless: bool,
+    ) -> Result<String, BrowserRefusal> {
+        let cdp_session = self.attach(conn, cdp_target_id).await?;
+        let mut steps = Vec::new();
+        if windowless {
+            steps.push((
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": HIDDEN_TAB_SIZE.0, "height": HIDDEN_TAB_SIZE.1,
+                    "deviceScaleFactor": 1, "mobile": false
+                }),
+            ));
+        }
+        if hidden || self.platform.own_tab_place() == OwnTabPlace::BoundWindow {
+            steps.push((
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            ));
+        }
+        for (method, params) in steps {
+            conn.call(Some(&cdp_session), method, params)
+                .await
+                .map_err(|e| route_err("the new tab could not be set up", e))?;
+        }
+        Ok(cdp_session)
+    }
+
+    /// The window that has just been opened for a tab, taken out of sight. It
+    /// is recognized by its place, where no screen is and which differs each
+    /// time, so that agents who open one at the same moment do not mix them
+    /// up. The proportion of the two numbers is the same at any display scale.
+    async fn conceal_new_window(
+        &self,
+        pid: i64,
+        before: &HashSet<u64>,
+        (left, top): (i32, i32),
+    ) -> Option<u64> {
+        let proportion = f64::from(left) / f64::from(top);
+        for attempt in 0..150 {
+            for window in self.platform.browser_windows(pid) {
+                if before.contains(&window) {
+                    continue;
+                }
+                let Ok(native) = self.platform.native_window(pid, window).await else {
+                    continue;
+                };
+                let (x, y) = (native.bounds.x, native.bounds.y);
+                let exact = (x / y.max(1.0) - proportion).abs() < 0.0004;
+                let off_screen = x >= f64::from(left) - 50.0;
+                if exact || (off_screen && attempt > 100) {
+                    self.platform.conceal_window(window);
+                    return Some(window);
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        None
+    }
+
+    /// A page may open a window of a size of its own, and the browser puts
+    /// that on the screen. While the tab is open, such windows follow it out
+    /// of sight.
+    fn mind_popups(
+        &self,
+        conn: &Arc<CdpConnection>,
+        pid: i64,
+        cdp_target_id: &str,
+        cdp_session: &str,
+    ) {
+        const REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+        let engine = self.weak_self.clone();
+        let conn = Arc::downgrade(conn);
+        let (target, session) = (cdp_target_id.to_owned(), cdp_session.to_owned());
+        let Some(mut events) = conn.upgrade().map(|conn| conn.subscribe()) else {
+            return;
+        };
+        let mut known = self.platform.browser_windows(pid);
+        let mut read_at = std::time::Instant::now();
+        tokio::spawn(async move {
+            loop {
+                let event = tokio::time::timeout(REFRESH, events.recv()).await;
+                let Some(engine) = engine.upgrade() else {
+                    return;
+                };
+                if conn.upgrade().is_none()
+                    || !engine.opened_tabs.lock().unwrap().contains_key(&target)
+                {
+                    return;
+                }
+                match event {
+                    Ok(None) => return,
+                    Ok(Some(event))
+                        if event.method == "Page.windowOpen"
+                            && event.session_id.as_deref() == Some(&session)
+                            && opens_a_window(&event.params["windowFeatures"]) =>
+                    {
+                        for _ in 0..200 {
+                            let new = engine.platform.browser_windows(pid);
+                            if let Some(window) = new.iter().find(|w| !known.contains(w)) {
+                                engine.platform.conceal_window(*window);
+                                known = new;
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        }
+                        read_at = std::time::Instant::now();
+                    }
+                    _ if read_at.elapsed() >= REFRESH => {
+                        known = engine.platform.browser_windows(pid);
+                        read_at = std::time::Instant::now();
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    /// What the page of an unseen tab opened becomes an unseen tab as well:
+    /// `(tab id, address)` of each. A tab without a window cannot open any, so
+    /// one is opened for it.
     pub(crate) async fn adopt_popups(
         &self,
         session: &str,
         validated: &ValidatedTab,
     ) -> Vec<(String, String)> {
         let mut adopted = Vec::new();
-        if validated.tab.hidden {
-            let wanted = validated
-                .conn
-                .browser_state()
-                .take_popups(&validated.tab.cdp_target_id);
+        if !validated.tab.hidden {
+            return adopted;
+        }
+        let conn = &validated.conn;
+        let mut wanted = conn
+            .browser_state()
+            .take_popups(&validated.tab.cdp_target_id);
+        if self.platform.own_tab_place() == OwnTabPlace::Nowhere {
             for url in wanted {
                 if let Ok((tab_id, _)) = self.open_tab(session, validated, &url, false).await {
                     adopted.push((tab_id, url));
                 }
             }
+            return adopted;
+        }
+        let Ok(mut targets) = conn.call(None, "Target.getTargets", json!({})).await else {
+            return adopted;
+        };
+        for info in targets["targetInfos"]
+            .as_array_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+        {
+            let (Some(id), Some(opener)) = (info["targetId"].as_str(), info["openerId"].as_str())
+            else {
+                continue;
+            };
+            {
+                let mut opened = self.opened_tabs.lock().unwrap();
+                let ours = opened.get(opener).is_some_and(|tab| tab.session == session);
+                if !ours || info["type"] != "page" || opened.contains_key(id) {
+                    continue;
+                }
+                opened.insert(
+                    id.to_owned(),
+                    OpenedTab {
+                        session: session.to_owned(),
+                        hidden: true,
+                        window: None,
+                        theirs: Value::Null,
+                        conn: Arc::downgrade(conn),
+                    },
+                );
+            }
+            let Ok(cdp_session) = self.set_up_own_tab(conn, id, true, false).await else {
+                continue;
+            };
+            self.mind_popups(conn, validated.record.pid, id, &cdp_session);
+            let tab_id = self.store.mint_tab_id();
+            conn.remember_tab_session(&tab_id, &cdp_session);
+            // One that has only just been opened has no address yet.
+            let asked = (!wanted.is_empty()).then(|| wanted.remove(0));
+            let url = info["url"]
+                .as_str()
+                .filter(|url| !url.is_empty() && *url != "about:blank")
+                .map(str::to_owned)
+                .or(asked)
+                .unwrap_or_default();
+            let tab = TabRecord {
+                tab_id: tab_id.clone(),
+                cdp_target_id: id.to_owned(),
+                title: String::new(),
+                url: url.clone(),
+                active: Some(false),
+                generation: validated.record.generation,
+                hidden: true,
+            };
+            if self
+                .store
+                .add_tab(session, &validated.record.target_id, tab)
+                .is_ok()
+            {
+                adopted.push((tab_id, url));
+            }
         }
         adopted
+    }
+
+    /// Show the person a tab that is in a window of its own. `false` if this
+    /// one is in none.
+    pub(crate) fn reveal_tab(&self, validated: &ValidatedTab) -> bool {
+        let window = self
+            .opened_tabs
+            .lock()
+            .unwrap()
+            .get(&validated.tab.cdp_target_id)
+            .and_then(|tab| tab.window);
+        window.is_some_and(|window| self.platform.reveal_window(window))
+    }
+
+    /// Before a window of an agent's closes: leave the browser with the place
+    /// of the person's window as the last one it saw.
+    async fn close_own_target(
+        conn: &CdpConnection,
+        id: &str,
+        tab: &OpenedTab,
+    ) -> anyhow::Result<()> {
+        if tab.window.is_some() && tab.theirs["windowState"] == "normal" {
+            let mut place = tab.theirs.clone();
+            if let Some(place) = place.as_object_mut() {
+                place.remove("windowState");
+            }
+            let own = conn
+                .call(
+                    None,
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": id }),
+                )
+                .await
+                .unwrap_or_default();
+            let _ = conn
+                .call(
+                    None,
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": own["windowId"], "bounds": place }),
+                )
+                .await;
+        }
+        conn.call(None, "Target.closeTarget", json!({ "targetId": id }))
+            .await
+            .map(|_| ())
     }
 
     /// Close a tab this driver opened. Any other tab is the person's.
@@ -1938,29 +2235,27 @@ impl BrowserEngine {
         validated: &ValidatedTab,
     ) -> Result<(), BrowserRefusal> {
         let cdp_target_id = &validated.tab.cdp_target_id;
-        if !self.opened_tabs.lock().unwrap().contains_key(cdp_target_id) {
+        let opened = self.opened_tabs.lock().unwrap().remove(cdp_target_id);
+        let Some(opened) = opened else {
             return Err(refuse(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
                 "only a tab opened through this driver can be closed; this one is the user's",
             ));
+        };
+        if let Err(error) = Self::close_own_target(&validated.conn, cdp_target_id, &opened).await {
+            self.opened_tabs
+                .lock()
+                .unwrap()
+                .insert(cdp_target_id.clone(), opened);
+            return Err(route_err("the tab did not close", error));
         }
-        validated
-            .conn
-            .call(
-                None,
-                "Target.closeTarget",
-                json!({ "targetId": cdp_target_id }),
-            )
-            .await
-            .map_err(|e| route_err("the tab did not close", e))?;
-        self.opened_tabs.lock().unwrap().remove(cdp_target_id);
         self.store
             .remove_tab(&validated.record.target_id, &validated.tab.tab_id);
         Ok(())
     }
 
     /// The hidden tabs of an ended session. Nobody could see or close them.
-    fn take_hidden_tabs(&self, session: &str) -> Vec<(Arc<CdpConnection>, String)> {
+    fn take_hidden_tabs(&self, session: &str) -> Vec<(Arc<CdpConnection>, String, OpenedTab)> {
         let mut opened = self.opened_tabs.lock().unwrap();
         let ended: Vec<_> = opened
             .iter()
@@ -1971,7 +2266,8 @@ impl BrowserEngine {
             .into_iter()
             .filter_map(|id| {
                 let tab = opened.remove(&id)?;
-                Some((tab.conn.upgrade().filter(|_| tab.hidden)?, id))
+                let conn = tab.conn.upgrade().filter(|_| tab.hidden)?;
+                Some((conn, id, tab))
             })
             .collect()
     }

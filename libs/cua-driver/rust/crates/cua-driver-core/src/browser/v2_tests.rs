@@ -18,8 +18,8 @@ use super::engine::BrowserEngine;
 use super::mock_cdp::{MockCdpServer, MockEvent, MockHandler, MockReply};
 use super::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserForegroundWatch, BrowserPlatform,
-    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, PrepareAction, PrepareOutcome,
-    PrepareRequest,
+    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, OwnTabPlace, PrepareAction,
+    PrepareOutcome, PrepareRequest,
 };
 use super::refusal::BrowserRefusal;
 use super::tools::{
@@ -57,6 +57,11 @@ pub(super) struct FixtureState {
     /// The browser window `Target.createTarget` puts a new tab in, if not the
     /// bound one.
     new_tab_window: Option<i64>,
+    /// The browser draws a tab only in a window.
+    tabs_need_a_window: bool,
+    /// Browser windows besides the bound one: id and place.
+    windows: std::collections::HashMap<u64, (f64, f64)>,
+    concealed: Vec<u64>,
     /// The person closed the bound window.
     window_gone: bool,
     native_peers: Option<Vec<NativeWindowInfo>>,
@@ -141,7 +146,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                         .find(|tab| tab["targetId"].as_str() == Some(target_id))
                         .and_then(|tab| tab["windowId"].as_i64())
                         .unwrap_or(11);
-                    MockReply::ok(json!({ "windowId": window_id }))
+                    MockReply::ok(json!({
+                        "windowId": window_id,
+                        "bounds": {
+                            "left": 0.0, "top": 0.0, "width": 800.0, "height": 600.0,
+                            "windowState": "normal"
+                        }
+                    }))
                 }
             }
             "Target.createTarget" => {
@@ -154,6 +165,13 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     return MockReply::ok(json!({ "targetId": id }));
                 }
                 let window = st.new_tab_window.unwrap_or(11);
+                if call.params["newWindow"] == true {
+                    // The person opens one of their own at the same moment.
+                    st.windows.insert(20, (30.0, 30.0));
+                    let at = |key: &str| call.params[key].as_f64().unwrap() * 1.5;
+                    let place = (at("left"), at("top"));
+                    st.windows.insert(21, place);
+                }
                 st.sibling_tabs.push(json!({
                     "targetId": id, "type": "page", "title": "", "url": "about:blank",
                     "attached": false, "windowId": window,
@@ -256,6 +274,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
             "Input.insertText"
             | "Emulation.setDeviceMetricsOverride"
             | "Emulation.setFocusEmulationEnabled"
+            | "Browser.setWindowBounds"
             | "Runtime.enable"
             | "Target.setDiscoverTargets"
             | "Page.setLifecycleEventsEnabled" => MockReply::ok(json!({})),
@@ -482,6 +501,27 @@ impl BrowserPlatform for FixturePlatform {
         })
     }
 
+    fn own_tab_place(&self) -> OwnTabPlace {
+        self.endpoint_state
+            .as_ref()
+            .filter(|state| state.lock().unwrap().tabs_need_a_window)
+            .map_or(OwnTabPlace::Nowhere, |_| OwnTabPlace::WindowAt(9000, 5000))
+    }
+
+    fn browser_windows(&self, _pid: i64) -> std::collections::HashSet<u64> {
+        let state = self.endpoint_state.as_ref().unwrap().lock().unwrap();
+        state.windows.keys().copied().collect()
+    }
+
+    fn conceal_window(&self, window_id: u64) {
+        let state = self.endpoint_state.as_ref().unwrap();
+        state.lock().unwrap().concealed.push(window_id);
+    }
+
+    fn reveal_window(&self, window_id: u64) -> bool {
+        window_id == 21
+    }
+
     async fn native_window(
         &self,
         pid: i64,
@@ -497,11 +537,16 @@ impl BrowserPlatform for FixturePlatform {
                 "the window is gone",
             ));
         }
+        let elsewhere = self
+            .endpoint_state
+            .as_ref()
+            .and_then(|state| state.lock().unwrap().windows.get(&window_id).copied());
+        let (x, y) = elsewhere.unwrap_or_default();
         Ok(NativeWindowInfo {
             pid,
             window_id,
             title: "Fixture - Chrome".into(),
-            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            bounds: Rect::new(x, y, 800.0, 600.0),
             geometry_exact: true,
             ownership: NativeOwnershipProof {
                 method: NativeOwnershipMethod::WindowServerOwner,
@@ -2116,6 +2161,75 @@ async fn a_tab_opens_hidden_and_only_such_a_tab_can_be_closed() {
     assert_eq!(
         structured(&gone)["refusal"]["code"],
         "browser_tab_not_found"
+    );
+}
+
+#[tokio::test]
+async fn a_tab_that_needs_a_window_gets_one_nobody_sees() {
+    let f = fixture_with(|st| {
+        st.tabs_need_a_window = true;
+        st.new_tab_window = Some(12);
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let order = |tab: &str, method: &str, params: Value| json!({"target_id":target, "tab_id":tab, "session":SESSION, "method":method, "params":params});
+    let opened = tool
+        .invoke(order(
+            &tab,
+            "Target.createTarget",
+            json!({"url":"https://fixture.test/mine"}),
+        ))
+        .await;
+    let mine = structured(&opened)["tab_id"].as_str().unwrap().to_owned();
+    assert_eq!(structured(&opened)["hidden"], true);
+    let asked = &recorded_calls(&f, "Target.createTarget")[0].1;
+    assert_eq!(
+        (&asked["left"], &asked["background"]),
+        (&json!(9000), &json!(true))
+    );
+    // Only the new window of the driver, at any display scale.
+    assert_eq!(f.state.lock().unwrap().concealed, [21]);
+    assert!(recorded_calls(&f, "Emulation.setDeviceMetricsOverride").is_empty());
+    assert_eq!(
+        recorded_calls(&f, "Emulation.setFocusEmulationEnabled").len(),
+        1
+    );
+
+    // Its page opens a real tab, which belongs to the agent too.
+    f.state.lock().unwrap().sibling_tabs.push(json!({
+        "targetId":"T_POPUP", "type":"page", "title":"", "url":"https://fixture.test/more",
+        "openerId":"T_NEW_0", "windowId":12,
+    }));
+    let seen = tool
+        .invoke(order(
+            &mine,
+            "Runtime.evaluate",
+            json!({"expression":"document.visibilityState === 'visible'"}),
+        ))
+        .await;
+    assert_eq!(
+        structured(&seen)["opened"][0]["url"],
+        "https://fixture.test/more"
+    );
+
+    // Showing it needs the foreground. Then it is the same window.
+    let show = order(&mine, "Target.activateTarget", json!({}));
+    assert_eq!(
+        structured(&tool.invoke(show.clone()).await)["refusal"]["code"],
+        "background_unavailable"
+    );
+    let mut front = show;
+    front["delivery_mode"] = json!("foreground");
+    assert_eq!(structured(&tool.invoke(front).await)["shown"], true);
+
+    // Before it closes, it goes where the person's window is.
+    tool.invoke(order(&mine, "Target.closeTarget", json!({})))
+        .await;
+    let place = &recorded_calls(&f, "Browser.setWindowBounds")[0].1;
+    assert_eq!(
+        (&place["windowId"], &place["bounds"]["width"]),
+        (&json!(12), &json!(800.0))
     );
 }
 

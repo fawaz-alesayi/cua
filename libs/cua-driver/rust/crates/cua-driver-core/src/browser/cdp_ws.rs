@@ -108,10 +108,13 @@ const TAB_METHODS: &[&str] = &[
 const EXISTING_PROFILE_INTERNAL_METHODS: &[&str] = &[
     "Browser.getWindowBounds",
     "Browser.getWindowForTarget",
+    "Browser.setWindowBounds",
     "Emulation.setDeviceMetricsOverride",
     "Emulation.setFocusEmulationEnabled",
     "Page.enable",
     "Page.setLifecycleEventsEnabled",
+    "Page.startScreencast",
+    "Page.stopScreencast",
     "Target.attachToTarget",
     "Target.closeTarget",
     "Target.createTarget",

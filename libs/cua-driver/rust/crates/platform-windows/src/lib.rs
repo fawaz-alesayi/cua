@@ -142,6 +142,14 @@ mod browser_launch_token;
 #[cfg(any(target_os = "windows", test))]
 mod browser_launch_focus;
 
+// Keeps the person's window in front while connecting to their browser.
+#[cfg(target_os = "windows")]
+mod browser_attach_focus;
+
+// The off-screen windows of agents' own tabs.
+#[cfg(target_os = "windows")]
+mod browser_own_window;
+
 #[cfg(target_os = "windows")]
 mod browser_standard_user;
 

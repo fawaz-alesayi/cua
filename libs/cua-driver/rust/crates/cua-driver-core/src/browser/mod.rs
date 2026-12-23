@@ -37,7 +37,7 @@ pub use engine::BrowserEngine;
 pub use platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserForegroundWatch, BrowserPlatform,
     ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    IsolatedLaunchForeground, PrepareAction, PrepareAttachment, PrepareAttachmentKind,
+    IsolatedLaunchForeground, OwnTabPlace, PrepareAction, PrepareAttachment, PrepareAttachmentKind,
     PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest, PrepareSideEffects,
     PrepareStrategy,
 };

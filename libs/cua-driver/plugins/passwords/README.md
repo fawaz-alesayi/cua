@@ -45,6 +45,20 @@ Logins and codes can come from:
 | Ente Auth | `connect ente` | | yes | |
 | Messages (Mac) | `connect messages` | | codes texted to your phone | |
 
+### Windows
+
+Agents that run outside your desktop, such as in a service, over SSH or in
+WSL, cannot reach your browser or your unlocked password manager. For those,
+install a small helper once. It starts with your desktop:
+
+```powershell
+python libs\cua-driver\plugins\passwords desktop-install --direct --grant existing-profile
+```
+
+The agent's command stays the same. In WSL, use the Windows Python by its path,
+`/mnt/c/.../python.exe`, and the Windows path of this folder.
+`desktop-remove` takes the helper away.
+
 ## What keeps a password safe
 
 - It goes from your password manager's own tool into the page. It is not part
@@ -55,7 +69,8 @@ Logins and codes can come from:
 - From then on it is removed from everything the driver returns, and drawn as
   dots in the page and its pictures, also when the page repeats it.
 - A texted code is only used if the message says it is for that site.
-- `audit.jsonl` in `~/.config/cua-passwords` records what was used, where and
+- `audit.jsonl` in `~/.config/cua-passwords` (Windows: `%LOCALAPPDATA%\cua-passwords`)
+  records what was used, where and
   when, without values.
 
 An agent that sets out to read a password from the page can do so: it may run

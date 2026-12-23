@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
     BrowserForegroundWatch, BrowserPlatform, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction,
-    PrepareOutcome, PrepareRequest,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, OwnTabPlace,
+    PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -1239,6 +1239,10 @@ impl BrowserPlatform for MacOsBrowserPlatform {
              whenever a new DevTools connection opens (sessions then share that one connection), \
              and turning remote debugging on needs Chrome in front",
         )
+    }
+
+    fn own_tab_place(&self) -> OwnTabPlace {
+        OwnTabPlace::Nowhere
     }
 
     fn keeps_remote_debugging_on(&self) -> bool {

@@ -191,7 +191,15 @@ impl Host<'_> {
     /// the page or takes over a step in it.
     async fn show(&mut self) -> Result<String> {
         if self.binding()?.tab()?.hidden {
-            // It has no place in a window. Load its page in a tab that does.
+            let mut args = self.binding()?.args()?;
+            args["method"] = json!("Target.activateTarget");
+            args["delivery_mode"] = json!("foreground");
+            if let Ok((data, _)) = self.page_call("browser_cdp", args).await {
+                if data["shown"] == true {
+                    return Ok(self.binding()?.tab_id.clone());
+                }
+            }
+            // It has no window. Load its page in a tab that does.
             let url = self.eval("location.href").await?;
             let hidden = self.binding()?.tab_id.clone();
             self.refresh_tabs().await?;

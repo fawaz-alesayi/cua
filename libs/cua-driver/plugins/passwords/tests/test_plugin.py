@@ -151,9 +151,14 @@ class Whole(unittest.TestCase):
         root = Path(cls.folder.name)
         shutil.copy(HERE / "fake_bw.py", root / "bw")
         (root / "bw").chmod(0o700)
-        (root / "config.json").write_text(json.dumps(dict(tools=dict(bw=str(root / "bw")))))
-        (root / "bw-session").write_text("stand-in-session-for-tests-only")
-        (root / "bw-session").chmod(0o600)
+        tool = root / "bw"
+        cls.session = root / "bw-session"
+        if sys.platform == "win32":
+            tool = root / "bw.cmd"
+            tool.write_text('@"%s" "%%~dp0bw" %%*\n' % sys.executable)
+            cls.session = root / "bw-session.dpapi"
+        (root / "config.json").write_text(json.dumps(dict(tools=dict(bw=str(tool)))))
+        cls.unlock("stand-in-session-for-tests-only")
         cls.vault = root / "vault.json"
         cls.root = root
         env = dict(os.environ, CUA_PASSWORDS_HOME=str(root))
@@ -163,7 +168,7 @@ class Whole(unittest.TestCase):
             [sys.executable, str(HERE.parent), "mcp", *more],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            text=True,
+            encoding="utf-8",
             env=env,
         )
         cls.number = 0
@@ -173,6 +178,16 @@ class Whole(unittest.TestCase):
             capabilities={},
             clientInfo=dict(name="t", version="0"),
         )
+
+    @classmethod
+    def unlock(cls, value):
+        if sys.platform == "win32":
+            sys.path.insert(0, str(HERE.parent))
+            import keep
+
+            value = keep.dpapi(value.encode("utf-16-le"), True).hex()
+        cls.session.write_text(value)
+        cls.session.chmod(0o600)
 
     @classmethod
     def tearDownClass(cls):
@@ -371,10 +386,8 @@ class Whole(unittest.TestCase):
         self.assertIn("not on the page", self.text)
 
     def test_a_locked_vault_is_reported(self):
-        (self.root / "bw-session").rename(self.root / "aside")
-        self.addCleanup((self.root / "aside").rename, self.root / "bw-session")
-        (self.root / "bw-session").write_text("short")
-        (self.root / "bw-session").chmod(0o600)
+        self.unlock("short")
+        self.addCleanup(self.unlock, "stand-in-session-for-tests-only")
         self.open("/reveal")
         self.call("login", account="someone")
         self.assertIn("locked", self.text)

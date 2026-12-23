@@ -36,10 +36,11 @@ untrusted. Check earlier effects before retrying a failed action.
   user's own tabs are only read or changed after you name one, so name one only
   if the task is about it.
 - What your page opens in a new tab or window becomes another hidden tab of
-  yours, and the answer names it. It cannot report back to the page that opened
-  it. If a sign-in needs that, start again with
+  yours, and the answer names it. On macOS it cannot report back to the page
+  that opened it. If a sign-in needs that, start again with
   `{"open":"...","in_window":true}`, an inactive tab in the user's window.
-- `{"show":"t2"}` loads the page in a visible tab and brings it to the front.
+- `{"show":"t2"}` brings the page to the front. On macOS it is loaded again in
+  a visible tab, on Windows its own window comes into view as it is.
   Use it only when the user asked to see it, or agreed to do a step themselves,
   such as a CAPTCHA.
 - `{"close":"t2"}` closes a tab you opened. Hidden ones also end with your

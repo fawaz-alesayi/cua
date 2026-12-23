@@ -13,6 +13,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
 
@@ -308,6 +309,18 @@ pub enum BrowserConsentOutcome {
     NotPresent,
 }
 
+/// Where a tab goes that the driver opens for a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnTabPlace {
+    /// Nowhere: the browser knows it, but no window shows it.
+    Nowhere,
+    /// In a window of its own at this position, which no screen shows. For
+    /// systems where the browser does not draw a tab without a window.
+    WindowAt(i32, i32),
+    /// Among the tabs of the bound window, not selected.
+    BoundWindow,
+}
+
 /// A live watch from [`BrowserPlatform::watch_browser_foreground`] or
 /// [`BrowserPlatform::guard_background_attach`]. Dropping it stops the watch.
 pub trait BrowserForegroundWatch: Send {
@@ -425,6 +438,26 @@ pub trait BrowserPlatform: Send + Sync {
     /// `background_unavailable` before discovery, setup or connection.
     fn existing_profile_attach_background_limitation(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Where a tab goes that the driver opens for a caller.
+    fn own_tab_place(&self) -> OwnTabPlace {
+        OwnTabPlace::BoundWindow
+    }
+
+    /// Every top-level window the browser shows. Only asked where
+    /// [`Self::own_tab_place`] is a window.
+    fn browser_windows(&self, _browser_pid: i64) -> HashSet<u64> {
+        HashSet::new()
+    }
+
+    /// Take a window the driver had opened off the screen, the taskbar and the
+    /// window switcher, for good, and keep it from being activated.
+    fn conceal_window(&self, _window_id: u64) {}
+
+    /// Put a concealed window on the screen, in front.
+    fn reveal_window(&self, _window_id: u64) -> bool {
+        false
     }
 
     /// Whether the browser's remote-debugging setting stays on once a setup
@@ -678,6 +711,22 @@ mod tests {
             "platform-linux/src/browser_platform.rs",
             &[
                 (
+                    "own_tab_place",
+                    "window managers place windows themselves; an unselected tab works",
+                ),
+                (
+                    "browser_windows",
+                    "no window is opened for a tab",
+                ),
+                (
+                    "conceal_window",
+                    "no window is opened for a tab",
+                ),
+                (
+                    "reveal_window",
+                    "no window is opened for a tab",
+                ),
+                (
                     "native_windows",
                     "no complete native peer snapshot is supplied; ambiguous binds retain their refusal",
                 ),
@@ -719,6 +768,18 @@ mod tests {
             "platform-macos/src/browser/platform.rs",
             &[
                 (
+                    "browser_windows",
+                    "a tab of its own is in no window here",
+                ),
+                (
+                    "conceal_window",
+                    "a tab of its own is in no window here",
+                ),
+                (
+                    "reveal_window",
+                    "a tab of its own is in no window here",
+                ),
+                (
                     "discover_spawned_endpoint",
                     "the spawned browser owns its listener; launcher handoff is Windows-only",
                 ),
@@ -738,14 +799,6 @@ mod tests {
                 (
                     "standalone_trusted_input_background_limitation",
                     "trusted CDP input reaches a background standalone browser without activating it",
-                ),
-                (
-                    "existing_profile_attach_background_limitation",
-                    "existing-profile attachment does not bring the browser forward",
-                ),
-                (
-                    "guard_background_attach",
-                    "only consulted when an attach background limitation is declared",
                 ),
                 (
                     "watch_browser_foreground",

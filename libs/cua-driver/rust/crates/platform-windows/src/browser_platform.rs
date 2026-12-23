@@ -3,7 +3,7 @@
 
 //! Windows identity and endpoint evidence for the first-class browser tools.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction,
-    PrepareOutcome, PrepareRequest,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, OwnTabPlace,
+    PrepareAction, PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -29,7 +29,7 @@ use cua_driver_core::browser::types::{
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
-    is_firefox, parse_devtools_active_port,
+    is_firefox, parse_devtools_active_port, BrowserForegroundWatch,
 };
 
 use crate::browser_installation_path::{
@@ -106,7 +106,7 @@ fn lock_focus_guard(state: &Mutex<LaunchFocusGuard>) -> MutexGuard<'_, LaunchFoc
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn current_foreground_window() -> Option<ForegroundWindow> {
+pub(crate) fn current_foreground_window() -> Option<ForegroundWindow> {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.0.is_null() {
         return None;
@@ -143,7 +143,7 @@ fn menu_open_on_foreground(hwnd_id: u64) -> bool {
     (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
 }
 
-fn restore_foreground_window_assisted(
+pub(crate) fn restore_foreground_window_assisted(
     target: ForegroundWindow,
     is_still_browser: impl Fn(u32) -> bool,
 ) -> bool {
@@ -2427,6 +2427,39 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             prior,
             foreground_lock,
         )))
+    }
+
+    fn existing_profile_attach_background_limitation(&self) -> Option<&'static str> {
+        Some("the browser shows its \"Allow remote debugging?\" prompt in a window that can take the foreground")
+    }
+
+    fn guard_background_attach(
+        &self,
+        browser_pid: i64,
+        _window_id: u64,
+    ) -> Option<Box<dyn BrowserForegroundWatch>> {
+        let pid = u32::try_from(browser_pid).ok()?;
+        crate::browser_own_window::sweep(pid);
+        Some(Box::new(
+            crate::browser_attach_focus::ForegroundKeeper::start(pid),
+        ))
+    }
+
+    fn own_tab_place(&self) -> OwnTabPlace {
+        let (left, top) = crate::browser_own_window::place();
+        OwnTabPlace::WindowAt(left, top)
+    }
+
+    fn browser_windows(&self, browser_pid: i64) -> HashSet<u64> {
+        u32::try_from(browser_pid).map_or_else(|_| HashSet::new(), crate::browser_own_window::list)
+    }
+
+    fn conceal_window(&self, window_id: u64) {
+        crate::browser_own_window::conceal(window_id);
+    }
+
+    fn reveal_window(&self, window_id: u64) -> bool {
+        crate::browser_own_window::reveal(window_id)
     }
 
     // Opening the settings page takes the foreground for a moment.
