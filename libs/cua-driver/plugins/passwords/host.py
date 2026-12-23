@@ -1,8 +1,10 @@
 """What differs between the systems, and the one kind of error agents are told about."""
 
 import os
+import shutil
 import stat
 import subprocess
+from pathlib import Path
 
 from settings import MAC, ROOT, WINDOWS
 
@@ -32,3 +34,15 @@ def root():
     """The folder of this plugin, made on first use."""
     ROOT.mkdir(mode=0o777 if WINDOWS else 0o700, parents=True, exist_ok=True)
     return ROOT
+
+
+def node():
+    """Node.js, also where a program started by the desktop does not look."""
+    if found := shutil.which("node"):
+        return found
+    if WINDOWS:
+        usual = [Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "nodejs/node.exe"]
+    else:
+        usual = [Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node")]
+        usual += sorted((Path.home() / ".nvm/versions/node").glob("*/bin/node"), reverse=True)
+    return next((str(p) for p in usual if p.exists()), None)

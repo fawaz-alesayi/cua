@@ -41,11 +41,15 @@ CODE_LIFE = 600
 
 def driver():
     """The driver's program: the one named, else this fork's, else the released one."""
+    if host.WINDOWS:
+        programs = Path(os.environ.get("LOCALAPPDATA") or "") / "Programs/Cua"
     for name in (os.environ.get("CUA_DRIVER"), "cua-driver-local", "cua-driver"):
-        found = name and (
-            shutil.which(name) or shutil.which(str(Path.home() / ".local/bin" / name))
-        )
-        if found:
+        if not name:
+            continue
+        usual = Path.home() / ".local/bin" / name
+        if host.WINDOWS:
+            usual = programs / name / "bin" / (name + ".exe")
+        if found := shutil.which(name) or shutil.which(str(usual)):
             return found
     raise SystemExit(
         "cua-passwords: cua-driver was not found. Install it, or set CUA_DRIVER to its path."
@@ -442,17 +446,7 @@ class Authenticator:
         self.credentials, self.keeps, self.held = credentials, keeps, []
 
     def __enter__(self):
-        node = shutil.which("node") or next(
-            (
-                str(p)
-                for p in (Path("/opt/homebrew/bin/node"), Path("/usr/local/bin/node"))
-                if p.exists()
-            ),
-            None,
-        )
-        if not node:
-            nvm = sorted((Path.home() / ".nvm/versions/node").glob("*/bin/node"), reverse=True)
-            node = str(nvm[0]) if nvm else None
+        node = host.node()
         require(node, "node_missing")
         self.process = subprocess.Popen(
             [node, str(HERE / "authenticator.cjs")],

@@ -1315,6 +1315,33 @@ fn canonical_discovered_websocket_url(url: &str, expected_port: u16) -> Option<S
         })
 }
 
+/// Whether `pid` runs the program the person chose to open web pages with.
+pub fn is_default_browser(pid: u32) -> bool {
+    use windows::core::{w, PWSTR};
+    use windows::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_NONE, ASSOCSTR_EXECUTABLE};
+
+    let mut buffer = [0u16; 1024];
+    let mut length = buffer.len() as u32;
+    let found = unsafe {
+        AssocQueryStringW(
+            ASSOCF_NONE,
+            ASSOCSTR_EXECUTABLE,
+            w!("https"),
+            None,
+            Some(PWSTR(buffer.as_mut_ptr())),
+            &mut length,
+        )
+    };
+    let length = (length as usize).saturating_sub(1).min(buffer.len());
+    if found.is_err() || length == 0 {
+        return false;
+    }
+    let chosen = String::from_utf16_lossy(&buffer[..length]);
+    process_identity(pid).is_ok_and(|(_, program)| {
+        program.is_some_and(|program| program.eq_ignore_ascii_case(&chosen))
+    })
+}
+
 fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
     let handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|_| {
@@ -2400,6 +2427,11 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             prior,
             foreground_lock,
         )))
+    }
+
+    // Opening the settings page takes the foreground for a moment.
+    fn keeps_remote_debugging_on(&self) -> bool {
+        true
     }
 
     fn frontmost_app_pid(&self) -> Option<i64> {

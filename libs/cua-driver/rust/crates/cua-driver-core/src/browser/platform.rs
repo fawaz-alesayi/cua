@@ -695,7 +695,7 @@ mod tests {
                 ),
                 (
                     "keeps_remote_debugging_on",
-                    "turning the setting back off does not bring the browser forward here",
+                    "not measured here; the setting is turned back off after each session",
                 ),
                 (
                     "watch_browser_foreground",
@@ -746,10 +746,6 @@ mod tests {
                 (
                     "guard_background_attach",
                     "only consulted when an attach background limitation is declared",
-                ),
-                (
-                    "keeps_remote_debugging_on",
-                    "turning the setting back off does not bring the browser forward here",
                 ),
                 (
                     "watch_browser_foreground",

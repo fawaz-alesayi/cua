@@ -139,12 +139,19 @@ def keep_session(value):
 
 
 def bw(*args, data=None, timeout=60):
-    program = providers.tool("bw")
+    program = Path(providers.tool("bw"))
     env = providers.environment(BW_SESSION=session(), BW_NOINTERACTION="true")
     # The tool is a script for Node.js, which is usually installed beside it.
-    env["PATH"] = str(Path(program).parent) + os.pathsep + env["PATH"]
+    env["PATH"] = str(program.parent) + os.pathsep + env["PATH"]
+    command = [str(program)]
+    script = program.parent / "node_modules/@bitwarden/cli/build/bw.js"
+    if host.WINDOWS and script.is_file():
+        # Past npm's batch file, which would read special characters its own way.
+        node = host.node()
+        require(node, "vault_cli_missing")
+        command = [node, str(script)]
     r = sp.run(
-        [program, *args, "--nointeraction"],
+        [*command, *args, "--nointeraction"],
         check=False,
         input=data,
         stdin=sp.DEVNULL if data is None else None,
