@@ -252,6 +252,10 @@ without a session, 8 hours after the prompt that opened it, when the daemon
 restarts, on `cua-driver revoke --all`, or when the driver turns remote
 debugging back off; the next session after that prompts once again.
 
+When a Mac runs out of memory, macOS pauses whole apps. A paused browser shows
+no prompt and answers nothing. The packed `browser` tool notices, presses
+**Resume** for that browser in the macOS memory window, and says so.
+
 Chrome approves one connection per prompt and holds that connection until the
 prompt is answered. The driver presses the exact **Allow** itself when it can
 read the prompt. When it cannot, an attach the user can see keeps that same

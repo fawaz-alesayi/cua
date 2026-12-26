@@ -52,7 +52,8 @@ impl Live {
         hint
     }
 
-    pub(super) async fn browser_window(&self) -> Result<Window> {
+    /// The browser's windows to work from, the best one first.
+    pub(super) async fn browser_windows(&self) -> Result<Vec<Window>> {
         // Use exactly the selection apps reports. Once a selected process
         // exits, only a newly verified, unambiguous browser may be used.
         let selected = self.selected();
@@ -79,7 +80,7 @@ impl Live {
         if windows.iter().any(usual) {
             windows.retain(usual);
         }
-        choose(windows, selected)
+        in_order(windows, selected)
     }
 
     /// Browser windows on another Space or desktop than the person's. Work in
@@ -149,9 +150,40 @@ fn choose(mut windows: Vec<Window>, selected: Option<u32>) -> Result<Window> {
     Ok(*front)
 }
 
+/// The chosen window, then the others of the same browser. Any of them leads
+/// to it, should the first be gone or show no page.
+fn in_order(windows: Vec<Window>, selected: Option<u32>) -> Result<Vec<Window>> {
+    let first = choose(windows.clone(), selected)?;
+    let mut order = windows;
+    order.retain(|w| w.pid == first.pid);
+    order.sort_by_key(|w| (w.id != first.id, std::cmp::Reverse(w.rank)));
+    Ok(order)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_other_windows_of_the_same_browser_follow_the_chosen_one() {
+        let window = |pid, id, rank| Window {
+            pid,
+            id,
+            rank: Some(rank),
+        };
+        let windows = vec![
+            window(7, 1, 1),
+            window(8, 4, 9),
+            window(7, 2, 5),
+            window(7, 3, 3),
+        ];
+        let ids = |selected| -> Vec<u64> {
+            let order = in_order(windows.clone(), selected).unwrap();
+            order.iter().map(|w| w.id).collect()
+        };
+        assert_eq!(ids(Some(7)), [2, 3, 1]);
+        assert_eq!(ids(None), [4]);
+    }
 
     #[test]
     fn windows_on_another_space_are_found_but_hidden_ones_are_not() {

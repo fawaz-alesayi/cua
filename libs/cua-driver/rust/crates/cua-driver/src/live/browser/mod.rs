@@ -12,7 +12,7 @@ mod request;
 
 use super::{call, camera::Capture, structured, transport::Desktop, Driver, Journal, Live, State};
 use anyhow::{bail, ensure, Context, Result};
-use binding::{error_code, Attachment};
+use binding::{connection_lost, error_code, Attachment};
 use cua_driver_sdk::ToolResult;
 use request::Step;
 pub(super) use request::{tool, Request};
@@ -60,10 +60,7 @@ pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, lo
         .await
     {
         // The tab or the browser is gone. Start afresh with the next call.
-        if matches!(
-            error_code(&error),
-            Some("browser_binding_stale" | "browser_tab_not_found" | "browser_consent_required")
-        ) {
+        if connection_lost(&error) || error_code(&error) == Some("browser_tab_not_found") {
             host.live.browser.detach();
         }
         host.fail("observe", None, error);
@@ -74,8 +71,15 @@ impl Host<'_> {
     fn fail(&mut self, phase: &str, index: Option<usize>, error: anyhow::Error) {
         let code = error_code(&error).unwrap_or(phase);
         let label = index.map_or_else(|| phase.to_owned(), |i| format!("Step {i} ({phase})"));
+        let text = if phase != "attach" && connection_lost(&error) {
+            "the connection to the browser was lost, and your tabs with it. Call again and open \
+             the address again: that reconnects. There is nothing for the user to approve."
+                .to_owned()
+        } else {
+            error.to_string()
+        };
         self.log
-            .browser_failure(code, index, format!("{label}: {error}"));
+            .browser_failure(code, index, format!("{label}: {text}"));
     }
 
     async fn execute(&mut self, tab: Option<String>, steps: Vec<Step>) -> Result<()> {

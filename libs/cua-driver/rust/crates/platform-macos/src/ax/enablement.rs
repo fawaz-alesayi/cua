@@ -395,6 +395,33 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
     }
 }
 
+/// For a reader of the browser's own controls: ask once for accessibility and
+/// do not wait for the page's tree. That tree never comes for a crashed tab,
+/// and a prompt would go unanswered meanwhile.
+///
+/// # Safety
+///
+/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
+pub unsafe fn ask_chromium_once(pid: i32, app_element: AXUIElementRef) {
+    static ASKED: LazyLock<Mutex<HashMap<i32, ProcessStartStamp>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let Some(stamp) = process_start_stamp(pid) else {
+        return;
+    };
+    let known = opted_in(
+        ENABLEMENT_STATE
+            .lock()
+            .ok()
+            .and_then(|state| state.get(&pid).copied())
+            .as_ref(),
+        Some(stamp),
+    );
+    let asked = ASKED.lock().ok().and_then(|mut a| a.insert(pid, stamp));
+    if !known && asked != Some(stamp) {
+        enable_chromium_accessibility(app_element, || is_chromium_family(pid));
+    }
+}
+
 /// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
 fn opted_in(cached: Option<&ProcessEnablement>, observed: Option<ProcessStartStamp>) -> bool {
     matches!(

@@ -348,6 +348,21 @@ pub(crate) fn walk_native_chrome_bounded(
         DEFAULT_MAX_DEPTH,
         WalkBudget::nodes_only(max_elements),
         false,
+        true,
+    )
+}
+
+/// The same for a prompt somebody waits on, read again until it shows: the
+/// page behind it is not waited for.
+pub(crate) fn walk_prompt_bounded(pid: i32, window_id: u32, max_elements: usize) -> TreeWalkResult {
+    walk_tree_with_web_content(
+        pid,
+        Some(window_id),
+        None,
+        DEFAULT_MAX_DEPTH,
+        WalkBudget::nodes_only(max_elements),
+        false,
+        false,
     )
 }
 
@@ -362,7 +377,7 @@ pub fn walk_tree_budgeted(
     max_depth: usize,
     budget: WalkBudget,
 ) -> TreeWalkResult {
-    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true)
+    walk_tree_with_web_content(pid, window_id, query, max_depth, budget, true, true)
 }
 
 fn walk_tree_with_web_content(
@@ -372,6 +387,7 @@ fn walk_tree_with_web_content(
     max_depth: usize,
     mut budget: WalkBudget,
     include_web_content: bool,
+    await_web_content: bool,
 ) -> TreeWalkResult {
     super::responsiveness::install_default_messaging_timeout();
 
@@ -441,7 +457,11 @@ fn walk_tree_with_web_content(
             // the now-materialized (potentially large) tree bounded. An app that
             // has not started answering AX rejects the flip without caching the
             // refusal, so each launch-wait attempt asks again.
-            super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
+            if await_web_content {
+                super::enablement::ensure_chromium_ax_enabled(pid, app_elem);
+            } else {
+                super::enablement::ask_chromium_once(pid, app_elem);
+            }
 
             let (mut top_level, ax_windows_error, ax_windows_elapsed, mut enumeration) =
                 copy_top_level(app_elem, pid, window_id);

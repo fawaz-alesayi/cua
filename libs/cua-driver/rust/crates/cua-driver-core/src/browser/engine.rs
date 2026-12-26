@@ -394,6 +394,25 @@ fn opens_a_window(features: &Value) -> bool {
     })
 }
 
+/// See [`BrowserEngine::keep_front`].
+struct FrontKeeper {
+    platform: Arc<dyn BrowserPlatform>,
+    guard: Option<Box<dyn super::platform::BrowserForegroundWatch>>,
+    previous: Option<i64>,
+    pid: i64,
+}
+
+impl Drop for FrontKeeper {
+    fn drop(&mut self) {
+        let came_forward = self.guard.take().is_some_and(|guard| guard.finish());
+        if let Some(previous) = self.previous {
+            if came_forward || self.platform.frontmost_app_pid() == Some(self.pid) {
+                self.platform.restore_frontmost_app(previous, self.pid);
+            }
+        }
+    }
+}
+
 impl BrowserEngine {
     /// Create the engine and wire session-end cleanup for the
     /// capability store. Platform crates call this once and register
@@ -843,6 +862,9 @@ impl BrowserEngine {
                 ));
             }
 
+            // The browser asks again for every new connection, and comes to
+            // the front to do so.
+            let front = self.keep_front(pid, grant.window_id)?;
             let old_generation = grant.generation;
             let new_generation = self.existing_profile_grants.bump_generation(
                 session,
@@ -892,6 +914,7 @@ impl BrowserEngine {
                     }
                 }
             };
+            drop(front);
             let current = self
                 .existing_profile_grant(session, transport_session, pid)
                 .await;
@@ -946,6 +969,32 @@ impl BrowserEngine {
             "last_error": last_error.map(|_| "connection_failed"),
             "retryable": false,
         })))
+    }
+
+    /// Keep the app the person works in in front of the browser `pid` until
+    /// the result is dropped. Refuses where that cannot be done, before
+    /// anything has changed.
+    fn keep_front(&self, pid: i64, window_id: u64) -> Result<Option<FrontKeeper>, BrowserRefusal> {
+        let previous = self.platform.frontmost_app_pid();
+        let limitation = self
+            .platform
+            .existing_profile_attach_background_limitation();
+        let (Some(limitation), false) = (limitation, previous == Some(pid)) else {
+            return Ok(None);
+        };
+        let guard = self.platform.guard_background_attach(pid, window_id);
+        if guard.is_none() {
+            return Err(refuse(
+                BrowserRefusalCode::BrowserRequiresSetup,
+                format!("the connection to the browser was lost, and {limitation}; run browser_prepare again"),
+            ));
+        }
+        Ok(Some(FrontKeeper {
+            platform: Arc::clone(&self.platform),
+            guard,
+            previous,
+            pid,
+        }))
     }
 
     async fn connection_for_record(
@@ -1674,7 +1723,7 @@ impl BrowserEngine {
             .is_some_and(|context| context.capability_manifest().is_some())
         {
             let live_url = self
-                .live_top_level_url(&conn, &cdp_session, &tab.cdp_target_id)
+                .live_top_level_url(&conn, &cdp_session, &tab.cdp_target_id, false)
                 .await?;
             // A browser mutation admitted for a delegated session must use
             // that exact session's capability manifest. Falling back to the
@@ -1787,13 +1836,17 @@ impl BrowserEngine {
     /// JavaScript dialog is open the renderer is blocked and `Page.getFrameTree`
     /// never replies, so the browser process's own record of the target is
     /// used instead: the document cannot navigate until the dialog is handled.
+    /// That record also does when the page itself is left alone (`opaque`), so
+    /// that a crashed or frozen tab does not stand in the way of another one.
     async fn live_top_level_url(
         &self,
         conn: &CdpConnection,
         cdp_session: &str,
         cdp_target_id: &str,
+        opaque: bool,
     ) -> Result<String, BrowserRefusal> {
-        let (method, params, session, pointer) = if conn.dialog_state(cdp_target_id).is_some() {
+        let from_browser = opaque || conn.dialog_state(cdp_target_id).is_some();
+        let (method, params, session, pointer) = if from_browser {
             (
                 "Target.getTargetInfo",
                 json!({ "targetId": cdp_target_id }),
@@ -1829,6 +1882,7 @@ impl BrowserEngine {
         session: &str,
         target_id: &str,
         tab_id: &str,
+        opaque: bool,
     ) -> Result<(ValidatedTab, String), BrowserRefusal> {
         let validated = self.validate_tab(session, target_id, tab_id).await?;
         let live_url = self
@@ -1836,6 +1890,7 @@ impl BrowserEngine {
                 &validated.conn,
                 &validated.cdp_session,
                 &validated.tab.cdp_target_id,
+                opaque,
             )
             .await?;
         let live_origin = protected_live_origin_scope(&live_url)?;

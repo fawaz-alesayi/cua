@@ -9,10 +9,11 @@ use std::{collections::HashSet, iter};
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 use cua_driver_core::browser::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserRefusal, BrowserRefusalCode,
+    NO_PROMPT_SEEN,
 };
 
 use crate::ax::bindings::{kAXErrorSuccess, perform_action, AXUIElementRef};
-use crate::ax::tree::{walk_native_chrome_bounded, AXNode, TreeWalkResult};
+use crate::ax::tree::{walk_prompt_bounded, AXNode, TreeWalkResult};
 
 const CONSENT_MAX_ELEMENTS: usize = 5_000;
 
@@ -487,11 +488,7 @@ fn read_consent_trees(pid: i32, window_id: u32) -> Result<ConsentTrees, BrowserR
         .into_iter()
         .chain(floating.into_iter().filter(|window| window.layer > 0));
     for candidate in consent_surface_ids(windows, pid, window_id) {
-        trees.push(walk_native_chrome_bounded(
-            pid,
-            candidate,
-            CONSENT_MAX_ELEMENTS,
-        ))?;
+        trees.push(walk_prompt_bounded(pid, candidate, CONSENT_MAX_ELEMENTS))?;
     }
     Ok(trees)
 }
@@ -604,6 +601,13 @@ pub async fn handle(
             .iter()
             .any(|nodes| remote_debugging_sheet_present_with_focus(nodes, &ax_node_is_focused));
         saw_prompt |= prompt_present;
+        if !saw_prompt && Instant::now() >= deadline {
+            return Err(BrowserRefusal::new(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                "the browser showed no remote-debugging prompt",
+            )
+            .with_detail(serde_json::json!({ "reason": NO_PROMPT_SEEN })));
+        }
         if let Some(outcome) = settled_after_scan(
             accepted_prompt,
             prompt_present,

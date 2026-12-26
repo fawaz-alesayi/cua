@@ -134,21 +134,37 @@ const AUTOMATIC_CONSENT_BOUND: Duration = Duration::from_secs(4);
 /// nothing, and the next attempt raises another one.
 pub(crate) const PERSON_CONSENT_BOUND: Duration = Duration::from_secs(120);
 
+/// How long an attach nobody can see waits for a slow browser to show its
+/// prompt, for the driver to answer.
+const GUARDED_CONSENT_BOUND: Duration = Duration::from_secs(20);
+
+/// `reason` in the detail of a platform's refusal when the browser never
+/// showed its prompt: it is frozen or very slow, and nobody could answer.
+pub const NO_PROMPT_SEEN: &str = "no_prompt_seen";
+
 /// Refusal for a prompt nobody answered before the attempt gave up.
 fn unanswered_consent_refusal(waited: Duration, cause: Option<BrowserRefusal>) -> BrowserRefusal {
-    BrowserRefusal::new(
-        BrowserRefusalCode::BrowserConsentRequired,
+    let seconds = waited.as_secs().max(AUTOMATIC_CONSENT_BOUND.as_secs());
+    let unseen = cause.as_ref().and_then(|cause| cause.detail.as_ref());
+    let message = if unseen.is_some_and(|detail| detail["reason"] == NO_PROMPT_SEEN) {
         format!(
-            "the browser's \"Allow remote debugging?\" prompt was not answered within {} s; the \
-             driver closed its pending connection and the prompt, and changed nothing else",
-            waited.as_secs().max(AUTOMATIC_CONSENT_BOUND.as_secs())
-        ),
+            "the browser did not answer within {seconds} s and showed no \"Allow remote \
+             debugging?\" prompt, so there is nothing to allow: it is frozen or very slow. The \
+             driver closed its pending connection and changed nothing else"
+        )
+    } else {
+        format!(
+            "the browser's \"Allow remote debugging?\" prompt was not answered within {seconds} s; \
+             the driver closed its pending connection and the prompt, and changed nothing else"
+        )
+    };
+    BrowserRefusal::new(BrowserRefusalCode::BrowserConsentRequired, message).with_detail(
+        serde_json::json!({
+            "reason": "browser_consent_unanswered",
+            "waited_for_person_ms": waited.as_millis() as u64,
+            "driver_cause": cause,
+        }),
     )
-    .with_detail(serde_json::json!({
-        "reason": "browser_consent_unanswered",
-        "waited_for_person_ms": waited.as_millis() as u64,
-        "driver_cause": cause,
-    }))
 }
 
 /// Refusal for a pending connection the browser closed without approving it.
@@ -2138,9 +2154,10 @@ impl BrowserEngine {
             }
         }
         // A person can answer the prompt only when it opens where they can
-        // see it. Under the background guard it opens on another Space.
+        // see it. Under the background guard it opens on another Space, and
+        // only the driver answers it, as soon as a slow browser shows it.
         let person_wait = if guarded {
-            Duration::ZERO
+            GUARDED_CONSENT_BOUND
         } else {
             PERSON_CONSENT_BOUND
         };
@@ -2302,6 +2319,18 @@ impl BrowserEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_browser_that_showed_no_prompt_is_not_reported_as_an_unanswered_one() {
+        let cause = |reason: &str| {
+            BrowserRefusal::new(BrowserRefusalCode::BrowserWrongTargetRefused, "x")
+                .with_detail(serde_json::json!({ "reason": reason }))
+        };
+        let say = |cause| unanswered_consent_refusal(PERSON_CONSENT_BOUND, cause).message;
+        assert!(say(Some(cause(NO_PROMPT_SEEN))).contains("nothing to allow"));
+        assert!(say(Some(cause("other"))).contains("was not answered within 120 s"));
+        assert!(say(None).contains("was not answered within 120 s"));
+    }
 
     #[tokio::test]
     async fn spawned_attestation_retries_absence_but_propagates_profile_errors() {

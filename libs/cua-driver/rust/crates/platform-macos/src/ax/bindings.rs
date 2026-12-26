@@ -1161,6 +1161,28 @@ pub fn ax_error_name(error: AXError) -> &'static str {
     }
 }
 
+/// The ids of `pid`'s ordinary windows: not its sheets, bubbles and panels.
+/// `None` when the app does not say.
+pub fn standard_windows_of_pid(pid: i32) -> Option<std::collections::HashSet<u32>> {
+    unsafe {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(app, AX_WINDOW_IDS_TIMEOUT_SECONDS);
+        let windows = copy_ax_windows_or_error(app);
+        CFRelease(app as CFTypeRef);
+        let mut found = std::collections::HashSet::new();
+        for window in windows.ok()? {
+            if copy_string_attr(window, "AXSubrole").as_deref() == Some("AXStandardWindow") {
+                found.extend(ax_get_window_id(window));
+            }
+            CFRelease(window as CFTypeRef);
+        }
+        Some(found)
+    }
+}
+
 /// CGWindowIDs of `pid`'s `AXWindows`, or `None` when that list cannot be
 /// read: the process is not trusted for Accessibility, the app does not
 /// answer within a short timeout, or AX reports an error. `None` means

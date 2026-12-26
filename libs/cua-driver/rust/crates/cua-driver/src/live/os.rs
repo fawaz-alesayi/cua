@@ -203,3 +203,48 @@ pub fn default_browser(pid: u32) -> bool {
         false
     }
 }
+
+/// Let a browser go on that macOS has paused because the Mac ran out of
+/// memory. Reports whether it had to, and fails if it could not.
+pub async fn wake(pid: u32) -> anyhow::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use platform_macos::low_memory::{is_paused, resume};
+        let pid = i32::try_from(pid)?;
+        if !is_paused(pid) {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            tokio::task::spawn_blocking(move || resume(pid)).await?,
+            "The Mac ran out of memory and macOS paused the browser, so it cannot answer. It could \
+             not be resumed from here. Tell the user: in the Force Quit window, choose the browser \
+             and Resume, and close what uses the most memory."
+        );
+        Ok(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        Ok(false)
+    }
+}
+
+/// The windows that can show web pages first, in the given order. What a
+/// browser says in a small window of its own, such as "Restore pages?" after a
+/// crash, comes last.
+pub async fn page_windows_first(pid: u32, ids: Vec<u64>) -> Vec<u64> {
+    #[cfg(target_os = "macos")]
+    if ids.len() > 1 {
+        let known = tokio::task::spawn_blocking(move || {
+            platform_macos::ax::bindings::standard_windows_of_pid(pid as i32)
+        });
+        if let Ok(Some(pages)) = known.await {
+            let is_page = |id: &u64| u32::try_from(*id).is_ok_and(|id| pages.contains(&id));
+            let (mut first, rest): (Vec<_>, Vec<_>) = ids.into_iter().partition(is_page);
+            first.extend(rest);
+            return first;
+        }
+    }
+    let _ = pid;
+    ids
+}

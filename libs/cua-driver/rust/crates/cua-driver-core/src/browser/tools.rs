@@ -145,8 +145,10 @@ pub(crate) async fn browser_protected_resource_scope(
     let runtime_session = crate::tool::current_dispatch_authorization_context()
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
+    // Opening another tab or closing this one does not touch its page.
+    let opaque = args["method"].as_str().is_some_and(is_tab_lifecycle);
     let (validated, live_origin) = engine
-        .attest_protected_tab(&runtime_session, target_id, tab_id)
+        .attest_protected_tab(&runtime_session, target_id, tab_id, opaque)
         .await?;
     let target = validated.record;
     let tab = validated.tab;

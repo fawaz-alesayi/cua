@@ -5,7 +5,7 @@
 //! the registry. The short tab ids in observations are local aliases.
 
 use super::*;
-use crate::live::target::Target;
+use crate::live::{os, target::Target};
 use serde::Deserialize;
 use std::{collections::HashSet, sync::Arc};
 
@@ -156,6 +156,28 @@ pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
     error.downcast_ref::<Refusal>().map(|e| e.code.as_str())
 }
 
+/// The window asked about is gone, is not the approved one or shows no page.
+fn window_moved(error: &anyhow::Error) -> bool {
+    matches!(
+        error_code(error),
+        Some("browser_binding_stale" | "browser_wrong_target_refused")
+    )
+}
+
+/// The connection to the browser ended, and every tab id with it.
+pub(super) fn connection_lost(error: &anyhow::Error) -> bool {
+    matches!(
+        error_code(error),
+        Some(
+            "browser_binding_stale"
+                | "browser_consent_required"
+                | "browser_consent_revoked"
+                | "browser_requires_setup"
+                | "browser_reconnect_exhausted"
+        )
+    )
+}
+
 fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     if reply.is_error
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
@@ -213,9 +235,14 @@ impl Host<'_> {
         Ok((data, reply))
     }
 
-    // This is the only automatic retry. It runs before any step is dispatched,
-    // never in response to failure or uncertain delivery of an input command.
+    // The only automatic retries are here. They run before any step is
+    // dispatched, never in response to failure or uncertain delivery of an
+    // input command.
     pub(super) async fn attach(&mut self) -> Result<()> {
+        if let Some(pid) = self.live.browser.attached().map(|b| b.driver.target.pid) {
+            self.wake(pid).await?;
+        }
+        let mut lost = None;
         // An agent that has a tab stays with it, whichever window or browser
         // the person looks at meanwhile.
         if self
@@ -223,34 +250,57 @@ impl Host<'_> {
             .browser
             .attached()
             .is_some_and(|b| b.pinned && b.driver.target.verify().is_ok())
-            && (self.binding()?.on_hidden() || self.refresh_binding().await.is_ok())
         {
-            return Ok(());
+            if self.binding()?.on_hidden() {
+                if !self.lost().await {
+                    return Ok(());
+                }
+                lost = self.forget();
+            } else if self.refresh_binding().await.is_ok() {
+                return Ok(());
+            }
         }
-        let window = match self.live.browser_window().await {
-            Ok(window) => window,
+        // A window can close, or turn out to be a prompt, while the browser is
+        // being reached. Another one leads to the same browser.
+        let mut left = 3;
+        loop {
+            let moved = match self.attach_to_a_window().await {
+                Err(error) if left > 1 && window_moved(&error) => error,
+                result => {
+                    if let (Ok(()), Some(tabs)) = (&result, lost) {
+                        self.log.push(format!(
+                            "The connection to the browser was lost, and your tabs with it: {tabs}. It is back. Open the address again."
+                        ));
+                    }
+                    return result;
+                }
+            };
+            left -= 1;
+            tracing::debug!("reattaching: {moved}");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    async fn attach_to_a_window(&mut self) -> Result<()> {
+        let windows = match self.live.browser_windows().await {
+            Ok(windows) => windows,
             Err(error) => {
                 self.live.browser.detach();
                 return Err(error);
             }
         };
+        let pid = windows[0].pid;
+        self.wake(pid).await?;
+        let ids = windows.iter().map(|w| w.id).collect();
+        let ids = os::page_windows_first(pid, ids).await;
         if self.live.browser.attached().is_some_and(|b| {
-            b.driver.target.pid == window.pid
-                && b.window_id == window.id
+            b.driver.target.pid == pid
+                && Some(&b.window_id) == ids.first()
                 && b.driver.target.verify().is_ok()
         }) {
             match self.refresh_tabs().await {
                 Ok(()) => return Ok(()),
-                Err(e)
-                    if matches!(
-                        error_code(&e),
-                        Some(
-                            "browser_binding_stale"
-                                | "browser_tab_not_found"
-                                | "browser_wrong_target_refused"
-                        )
-                    ) =>
-                {
+                Err(e) if window_moved(&e) || error_code(&e) == Some("browser_tab_not_found") => {
                     self.log
                         .push("Previous binding expired. Reattaching before any steps.");
                 }
@@ -258,17 +308,62 @@ impl Host<'_> {
             }
         }
         self.live.browser.detach();
-        let mut driver = self.live.driver.clone();
-        if self.live.selected() != Some(window.pid) {
-            driver.target = Arc::new(Target::select(window.pid)?);
+        let mut result = Ok(());
+        for id in ids {
+            result = self.attach_window(pid, id).await;
+            if !result.as_ref().is_err_and(window_moved) {
+                break;
+            }
         }
-        let anchor = json!({"pid":window.pid,"window_id":window.id});
+        result
+    }
+
+    /// Tell the agent when macOS had stopped the browser.
+    async fn wake(&mut self, pid: u32) -> Result<()> {
+        if os::wake(pid).await? {
+            self.log.push(
+                "The Mac had run out of memory and macOS had paused the browser. It is running again.",
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the connection the agent's hidden tab lived in has ended. A
+    /// page that is merely busy does not count.
+    async fn lost(&self) -> bool {
+        let ask = self.cdp_receipt(
+            "Runtime.evaluate",
+            json!({"expression":"1", "returnByValue":true, "timeout":500}),
+        );
+        match tokio::time::timeout(Duration::from_secs(1), ask).await {
+            Ok(Err(error)) => connection_lost(&error),
+            _ => false,
+        }
+    }
+
+    /// Hidden tabs end with their connection. Returns which ones those were.
+    fn forget(&mut self) -> Option<String> {
+        let binding = self.live.browser.attached()?;
+        let own = binding.tabs.iter().filter(|t| t.hidden);
+        let own: Vec<_> = own.map(|t| format!("{} {}", t.id, t.url)).collect();
+        self.live.browser.detach();
+        Some(own.join(" | "))
+    }
+
+    async fn attach_window(&mut self, pid: u32, window_id: u64) -> Result<()> {
+        let mut driver = self.live.driver.clone();
+        if self.live.selected() != Some(pid) {
+            driver.target = Arc::new(Target::select(pid)?);
+        }
+        let anchor = json!({"pid":pid,"window_id":window_id});
         let (mut data, mut reply) = self
             .send(&driver, "get_browser_state", anchor.clone())
             .await?;
+        // The approval names one window. For another window of the same browser
+        // it is made again, on the connection that is there: nothing is asked.
         if matches!(
             data["refusal"]["code"].as_str(),
-            Some("browser_requires_setup" | "browser_consent_required")
+            Some("browser_requires_setup" | "browser_consent_required" | "browser_binding_stale")
         ) {
             let mut setup = anchor.clone();
             setup["strategy"] = json!({"kind":"existing_profile"});
@@ -281,7 +376,7 @@ impl Host<'_> {
                 prep["message"]
             );
             ensure!(
-                prep["prepared_pid"].is_null() || prep["prepared_pid"] == window.pid,
+                prep["prepared_pid"].is_null() || prep["prepared_pid"] == pid,
                 "Browser process changed during setup. Check apps."
             );
             (data, reply) = self.send(&driver, "get_browser_state", anchor).await?;
@@ -296,7 +391,7 @@ impl Host<'_> {
             update_tabs(&mut tabs, &[], &mut self.live.browser.next_id, "", false)?;
         self.live.browser.state = Attachment::Attached(Box::new(Binding {
             driver,
-            window_id: window.id,
+            window_id,
             target_id: string(&data["target_id"])?.into(),
             theirs: tabs.iter().map(|t| t.id.clone()).collect(),
             tabs,

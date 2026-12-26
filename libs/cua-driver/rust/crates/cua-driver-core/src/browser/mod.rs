@@ -41,6 +41,7 @@ pub use platform::{
     PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest, PrepareSideEffects,
     PrepareStrategy,
 };
+pub use prepare::NO_PROMPT_SEEN;
 pub use refusal::{BrowserRefusal, BrowserRefusalCode};
 pub use setup_descriptor::{
     existing_profile_setup_descriptor, BrowserSetupDescriptor, EXISTING_PROFILE_SETUP_READY_TIMEOUT,

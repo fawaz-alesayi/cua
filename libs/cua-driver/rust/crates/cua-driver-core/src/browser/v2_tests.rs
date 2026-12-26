@@ -2507,6 +2507,27 @@ async fn an_open_dialog_moves_the_origin_proof_off_the_blocked_renderer() {
 }
 
 #[tokio::test]
+async fn opening_or_closing_a_tab_does_not_wait_for_the_page_it_starts_from() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    for method in ["Target.createTarget", "Target.closeTarget"] {
+        let args = json!({
+            "target_id": target, "tab_id": tab, "session": SESSION, "method": method,
+            "params": {"url": "https://other.test/"},
+        });
+        let scope = browser_protected_resource_scope(&f.engine, &args)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(scope["live_origin"], "https://fixture.test");
+    }
+    assert!(
+        recorded_calls(&f, "Page.getFrameTree").is_empty(),
+        "a crashed or frozen tab never answers"
+    );
+}
+
+#[tokio::test]
 async fn cdp_only_resolves_dialogs_on_the_owning_session() {
     let f = fixture_with(|st| st.dialog_open = true).await;
     let (target, tab) = bind(&f).await;

@@ -185,6 +185,10 @@ impl Host<'_> {
         )
         .await;
         self.adopt_popups()?;
+        let eval = match eval {
+            Ok(Err(error)) if connection_lost(&error) => return Err(error),
+            eval => eval,
+        };
         let mut header = self.tab_header()?;
         let binding = self.binding()?;
         let tab = binding.tab()?;
