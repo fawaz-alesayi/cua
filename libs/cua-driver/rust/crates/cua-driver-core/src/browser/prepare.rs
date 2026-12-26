@@ -1790,6 +1790,10 @@ impl BrowserEngine {
         request: PrepareRequest,
     ) -> Result<PrepareOutcome, BrowserRefusal> {
         let browser_pid = request.pid;
+        let _turn = match browser_pid {
+            Some(pid) => Some(super::turn::attach_turn(pid).await),
+            None => None,
+        };
         // Where the platform can guard it, attach in the background under the
         // guard instead of refusing.
         let background_guard = match (browser_pid, request.window_id) {

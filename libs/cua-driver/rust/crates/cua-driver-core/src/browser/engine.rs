@@ -862,6 +862,7 @@ impl BrowserEngine {
                 ));
             }
 
+            let turn = super::turn::attach_turn(pid).await;
             // The browser asks again for every new connection, and comes to
             // the front to do so.
             let front = self.keep_front(pid, grant.window_id)?;
@@ -915,6 +916,7 @@ impl BrowserEngine {
                 }
             };
             drop(front);
+            drop(turn);
             let current = self
                 .existing_profile_grant(session, transport_session, pid)
                 .await;
