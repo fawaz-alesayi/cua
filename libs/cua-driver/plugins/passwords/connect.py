@@ -74,11 +74,20 @@ def trying(message, *names):
         raise Stop(message + " Nothing was changed.") from None
 
 
-def bitwarden(_args):
-    """The session is made and kept by the owner, as `bw unlock --raw` gives it."""
+def bitwarden(args):
+    """The session is made and kept by the owner, as `bw unlock --raw` gives it,
+    or made here again and again with a master password left for that."""
     import vault
 
     find("bw")
+    if args.unattended:
+        password = getpass.getpass("Master password of Bitwarden (it stays hidden): ")
+        with trying("Bitwarden did not open with that.", vault.MASTER):
+            save(passwords="bitwarden")
+            keeper().put(vault.MASTER, password)
+            vault.unlock(vault.current())
+            vault.ready()
+        return
     before = settings.load()["passwords"]
     save(passwords="bitwarden")
     try:
@@ -274,6 +283,9 @@ def disconnect(what):
     for name in held.get(what, ()):
         keeper().drop(name)
     if what == "bitwarden":
+        import vault
+
+        keeper().drop(vault.MASTER)
         (ROOT / ("bw-session.dpapi" if WINDOWS else "bw-session")).unlink(missing_ok=True)
     if what in ("proton-pass", "ente"):
         shutil.rmtree(ROOT / what, ignore_errors=True)

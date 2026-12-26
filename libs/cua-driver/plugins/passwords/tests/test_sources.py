@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -479,6 +480,78 @@ class Texts(Base):
         self.assertNotIn(
             "{vault}", json.dumps(words.named(words.TOOLS)) + words.failure("vault_locked")
         )
+
+
+class Unlocking(Base):
+    """A vault that got locked, with a stand-in for the CLI."""
+
+    def setUp(self):
+        super().setUp()
+        self.valid, self.stored, self.calls = "S" * 44, "S" * 44, []
+        self.right = "stand-in master"
+
+        def run_bw(args, data=None, timeout=60, **env):
+            self.calls.append((args[0], sorted(env)))
+            say = lambda code, out=b"", err=b"": SimpleNamespace(returncode=code, stdout=out, stderr=err)  # noqa: E731
+            if args[0] == "unlock":
+                self.assertNotIn(self.right, " ".join(args))
+                if env["BW_PASSWORD"] != self.right:
+                    return say(1, err=b"Invalid master password.")
+                self.valid = chr(ord(self.valid[0]) + 1) * 44
+                return say(0, self.valid.encode())
+            open_ = env["BW_SESSION"] == self.valid
+            if args[0] == "status":
+                return say(0, json.dumps({"status": "unlocked" if open_ else "locked"}).encode())
+            return say(0, b"[]") if open_ else say(1, err=b"Vault is locked.")
+
+        def session():
+            host.require(self.stored, "vault_locked")
+            return self.stored
+
+        for item in (
+            patch.object(vault, "run_bw", run_bw),
+            patch.object(vault, "session", session),
+            patch.object(vault, "keep_session", lambda value: setattr(self, "stored", value)),
+            patch.object(keep, "drop", lambda name: self.kept.pop(name, None)),
+            patch.object(host, "root", lambda: self.root),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+
+    def did(self):
+        return [name for name, _ in self.calls]
+
+    def test_it_stays_locked_without_a_password_left_for_it(self):
+        self.valid = "X" * 44
+        self.refused("vault_locked", vault.bw, "list", "items")
+        self.stored = None
+        self.refused("vault_locked", vault.bw, "list", "items")
+        self.assertNotIn("unlock", self.did())
+
+    def test_it_opens_again_once_and_goes_on(self):
+        self.kept[vault.MASTER] = self.right
+        self.valid = "X" * 44
+        self.assertEqual(vault.bw("list", "items"), "[]")
+        self.assertEqual(self.did(), ["list", "unlock", "list"])
+        self.valid = "X" * 44
+        vault.ready()
+        self.stored = None
+        self.assertEqual(vault.bw("list", "items"), "[]")
+        self.assertEqual(self.did().count("unlock"), 3)
+        self.assertIn(("unlock", "bitwarden", "ok"), self.trail)
+
+    def test_a_session_another_program_made_is_used(self):
+        self.kept[vault.MASTER] = self.right
+        self.assertEqual(vault.unlock("old"), self.stored)
+        self.assertEqual(self.calls, [])
+
+    def test_a_changed_password_is_tried_once_and_forgotten(self):
+        self.kept[vault.MASTER] = "former"
+        self.valid = "X" * 44
+        self.refused("vault_locked", vault.bw, "list", "items")
+        self.refused("vault_locked", vault.bw, "list", "items")
+        self.assertEqual(self.did().count("unlock"), 1)
+        self.assertNotIn(vault.MASTER, self.kept)
 
 
 class Keeping(unittest.TestCase):

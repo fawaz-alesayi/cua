@@ -4,6 +4,7 @@ python3 <this folder> mcp [driver options]    the MCP server agents use
 python3 <this folder> connect <source>        choose where secrets come from
 python3 <this folder> disconnect <source>
 python3 <this folder> doctor                  whether they answer
+python3 <this folder> unlock                  open Bitwarden again (connect bitwarden --unattended)
 
 Windows, for agents outside your desktop (services, SSH, WSL):
 python <this folder> desktop-install [driver options]
@@ -47,6 +48,12 @@ def main():
     use.add_argument("--database", help="keepassxc: the .kdbx file")
     use.add_argument("--key-file", help="keepassxc: its key file")
     use.add_argument("--vault", help="proton-pass: the vault for new logins")
+    use.add_argument(
+        "--unattended",
+        action="store_true",
+        help="bitwarden: keep the master password in the system's own store and unlock with it",
+    )
+    commands.add_parser("unlock", help="make sure that Bitwarden is open, for other programs of yours")
     commands.add_parser("disconnect", help="forget what is kept for one").add_argument(
         "what", choices=sources
     )
@@ -66,6 +73,12 @@ def main():
     if args.command == "disconnect":
         connect.disconnect(args.what)
         print("Disconnected.")
+        return 0
+    if args.command == "unlock":
+        try:
+            vault.ready()
+        except Exception as ex:
+            return words.failure(str(ex) if str(ex) in words.FAILURES else "vault_request_failed")
         return 0
     bad = 0
     for name, state in vault.check().items():

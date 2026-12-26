@@ -45,6 +45,13 @@ Logins and codes can come from:
 | Ente Auth | `connect ente` | | yes | |
 | Messages (Mac) | `connect messages` | | codes texted to your phone | |
 
+When Bitwarden locks itself, only you can open it. If your agents have to go on
+without you, `connect bitwarden --unattended` keeps the master password in the
+login keychain (macOS), the keyring (Linux) or protected for your Windows user,
+and opens the vault with it when needed. Whatever runs as you can then open the
+vault too. `disconnect bitwarden` takes the password away again, and it is
+forgotten as soon as Bitwarden no longer accepts it.
+
 ### Windows
 
 Agents that run outside your desktop, such as in a service, over SSH or in

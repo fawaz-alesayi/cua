@@ -6,11 +6,13 @@ rules about sites, accounts and what is written down are here, for all of them.
 
 A secret goes from the password manager's own tool straight to the tab (or
 from the software authenticator straight to the vault). Nothing is logged
-except a value-free trail. The vault must already be unlocked by its owner;
-this module never unlocks, exports or prints anything.
+except a value-free trail. A locked vault stays locked, unless its owner left
+the master password in the system's own store for it (`connect bitwarden
+--unattended`). Nothing is ever exported or printed.
 """
 
 import base64
+import contextlib
 import datetime
 import getpass
 import hashlib
@@ -44,6 +46,8 @@ ROOT = settings.ROOT
 SESSION = ROOT / ("bw-session.dpapi" if sys.platform == "win32" else "bw-session")
 # The keyring entry looked up when there is no session file.
 KEYRING = "BW_SESSION"
+# The master password, if the owner chose to leave it (see keep.py).
+MASTER = "bitwarden-master"
 LOCK = threading.Lock()
 SYNC_EVERY = 600
 LOCAL = ("localhost", "127.0.0.1")
@@ -126,7 +130,18 @@ def session():
 
 
 def keep_session(value):
-    """`connect bitwarden`: where session() looks for it."""
+    """Where session() looks for it."""
+    if settings.MAC and not SESSION.exists():
+        # Other tools of the owner read the same entry. Through stdin, not as
+        # an argument.
+        line = 'add-generic-password -U -a "%s" -s "%s" -w "%s"\n' % (
+            getpass.getuser(),
+            KEYRING,
+            value,
+        )
+        sp.run(["/usr/bin/security", "-i"], input=line.encode(), stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=20)
+        require(session() == value, "vault_locked")
+        return
     if host.WINDOWS:
         data = keep.dpapi(value.encode("utf-16-le"), True)
         require(data is not None, "vault_locked")
@@ -138,9 +153,9 @@ def keep_session(value):
     os.replace(tmp, SESSION)
 
 
-def bw(*args, data=None, timeout=60):
+def run_bw(args, data=None, timeout=60, **env):
     program = Path(providers.tool("bw"))
-    env = providers.environment(BW_SESSION=session(), BW_NOINTERACTION="true")
+    env = providers.environment(BW_NOINTERACTION="true", **env)
     # The tool is a script for Node.js, which is usually installed beside it.
     env["PATH"] = str(program.parent) + os.pathsep + env["PATH"]
     command = [str(program)]
@@ -150,7 +165,7 @@ def bw(*args, data=None, timeout=60):
         node = host.node()
         require(node, "vault_cli_missing")
         command = [node, str(script)]
-    r = sp.run(
+    return sp.run(
         [*command, *args, "--nointeraction"],
         check=False,
         input=data,
@@ -162,12 +177,78 @@ def bw(*args, data=None, timeout=60):
         timeout=timeout,
         **host.SPAWN,
     )
-    if r.returncode != 0:
-        # The CLI's own one-line reason (for example "Vault is locked."),
-        # for the audit trail only. It never contains a stored value.
-        global last_error
-        last_error = re.sub(r"[^A-Za-z0-9 .,:'_-]", "", r.stderr.decode(errors="replace"))[:90]
-        require(not re.search(r"(?i)\blocked\b|not logged in", last_error), "vault_locked")
+
+
+def reason(r):
+    """The CLI's own one-line reason (for example "Vault is locked."), for the
+    audit trail only. It never contains a stored value."""
+    global last_error
+    last_error = re.sub(r"[^A-Za-z0-9 .,:'_-]", "", r.stderr.decode(errors="replace"))[:90]
+    return last_error
+
+
+@contextlib.contextmanager
+def one_at_a_time():
+    """Across programs: every unlock ends the session before it."""
+    with open(host.root() / ".unlock", "a+b") as f:
+        if host.WINDOWS:
+            import msvcrt
+
+            f.seek(0)
+            for _ in range(6):
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def current():
+    try:
+        return session()
+    except GuardError:
+        return None
+
+
+def unlock(spent):
+    """A session that works, after `spent` did not: another program's newer one,
+    or one made with the master password the owner left for this."""
+    with one_at_a_time():
+        now = current()
+        if now and now != spent:
+            return now
+        password = keep.get(MASTER)
+        require(password, "vault_locked")
+        r = run_bw(["unlock", "--raw", "--passwordenv", "BW_PASSWORD"], BW_PASSWORD=password, timeout=90)
+        value = r.stdout.decode().strip()
+        if r.returncode == 0 and re.fullmatch(r"[A-Za-z0-9+/=]{40,200}", value):
+            keep_session(value)
+            audit("unlock", "bitwarden", "ok")
+            return value
+        if re.search(r"(?i)invalid master password", reason(r)):
+            # It was changed. Do not knock on the door with the old one again.
+            keep.drop(MASTER)
+        audit("unlock", "bitwarden", "failed")
+        raise GuardError("vault_locked")
+
+
+def bw(*args, data=None, timeout=60):
+    used = current()
+    for again in (False, True):
+        if not used or again:
+            used = unlock(used)
+        r = run_bw(args, data, timeout, BW_SESSION=used)
+        if args[0] == "status" and r.returncode == 0:
+            locked = json.loads(r.stdout).get("status") == "locked"
+        else:
+            locked = r.returncode != 0 and re.search(r"(?i)\blocked\b|not logged in", reason(r))
+        if not locked:
+            break
+        # Nothing was done with a locked vault, so doing it again is safe.
+        require(not again, "vault_locked")
     require(r.returncode == 0, "vault_request_failed")
     return r.stdout.decode()
 
