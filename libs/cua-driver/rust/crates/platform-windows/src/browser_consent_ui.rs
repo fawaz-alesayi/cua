@@ -18,6 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 use crate::uia::UiaNode;
 
 const PROMPT_CLOSE_BOUND: Duration = Duration::from_secs(2);
+/// How long an accepted prompt may take to go away, with the presses below.
+const ACCEPT_BOUND: Duration = Duration::from_secs(8);
+/// Chromium drops a press on its prompts shortly after they or another of its
+/// windows appeared or moved, and one that follows another too closely (within
+/// a double click, half a second).
+const PRESS_AGAIN_AFTER: Duration = Duration::from_millis(800);
 const CHROMIUM_DIALOG_BUTTON_CLASS: &str = "MdTextButton";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,7 +405,6 @@ where
 
 // Chromium can ignore Invoke even when UIA reports success. Observe the
 // original native surface by title, even while its buttons are changing.
-// Never issue another Allow while a person may be answering the prompt.
 fn prompt_still_open(nodes: &[UiaNode], title: &str) -> bool {
     nodes.iter().any(|node| {
         matches!(node.control_type.as_str(), "Window" | "Pane")
@@ -409,31 +414,72 @@ fn prompt_still_open(nodes: &[UiaNode], title: &str) -> bool {
     })
 }
 
-async fn confirm_closed<F>(
+/// Wait until the prompt whose Allow was pressed is gone. While that same
+/// prompt stays open the press was ignored, so it is repeated. A look that
+/// fails says nothing about the prompt; the next one may succeed.
+async fn confirm_closed<F, P>(
     mut observe: impl FnMut() -> F + Send,
+    mut press: impl FnMut() -> P + Send,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal>
 where
     F: std::future::Future<Output = Result<bool, BrowserRefusal>> + Send,
+    P: std::future::Future<Output = Result<(), BrowserRefusal>> + Send,
 {
     let mut observed_open = false;
+    let mut unreadable = None;
     let confirmation = async {
-        while observe().await? {
-            observed_open = true;
+        let mut pressed = tokio::time::Instant::now();
+        loop {
+            match observe().await {
+                Ok(false) => return Ok(BrowserConsentOutcome::Accepted),
+                Ok(true) => {
+                    observed_open = true;
+                    if pressed.elapsed() >= PRESS_AGAIN_AFTER {
+                        press().await?;
+                        pressed = tokio::time::Instant::now();
+                    }
+                }
+                Err(error) if error.code == BrowserRefusalCode::BrowserRouteUnavailable => {
+                    unreadable = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        Ok(BrowserConsentOutcome::Accepted)
     };
-    match tokio::time::timeout(PROMPT_CLOSE_BOUND, confirmation).await {
+    match tokio::time::timeout(ACCEPT_BOUND, confirmation).await {
         Ok(result) => result,
         Err(_) if observed_open => Err(BrowserRefusal::new(
             BrowserRefusalCode::BrowserConsentRequired,
             "the remote-debugging consent prompt remained open after Allow",
         )),
-        Err(_) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            "could not confirm that the remote-debugging consent prompt closed after Allow",
-        )),
+        Err(_) => Err(unreadable.unwrap_or_else(|| {
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRouteUnavailable,
+                "could not confirm that the remote-debugging consent prompt closed after Allow",
+            )
+        })),
     }
+}
+
+/// Press Allow once more, if the prompt with this title is still there whole.
+async fn press_again(hwnd: u64, pid: u32, title: &str) -> Result<(), BrowserRefusal> {
+    prove_window_owner(hwnd, pid)?;
+    let Ok(tree) =
+        tokio::task::spawn_blocking(move || ConsentNodes(crate::uia::walk_tree(hwnd, None).nodes))
+            .await
+    else {
+        return Ok(());
+    };
+    if let Ok(Some(actions)) = exact_consent_actions_with(&tree.0, native_button_properties) {
+        if actions.title == title {
+            // The prompt may go away in between; the next look tells.
+            let _ = cua_driver_core::blocking::run_blocking_section(|| unsafe {
+                invoke(actions.allow)
+            });
+        }
+    }
+    Ok(())
 }
 
 fn exact_cancel_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
@@ -531,7 +577,7 @@ pub async fn handle(
                 });
                 drop(tree);
                 invoked?;
-                return confirm_closed(|| async {
+                let look = || async {
                     prove_window_owner(hwnd, pid)?;
                     let nodes = tokio::task::spawn_blocking(move || {
                         crate::uia::walk_native_tree(hwnd).map(ConsentNodes)
@@ -547,8 +593,8 @@ pub async fn handle(
                     })?;
                     prove_window_owner(hwnd, pid)?;
                     Ok(prompt_still_open(&nodes.0, &title))
-                })
-                .await;
+                };
+                return confirm_closed(look, || press_again(hwnd, pid, &title)).await;
             }
             Ok(None) => drop(tree),
             Err(error) => {
@@ -662,16 +708,51 @@ mod tests {
             .to_owned();
         // A button disappearing during a redraw does not prove closure.
         nodes.pop();
-        let mut reads = 0;
-        let error = confirm_closed(|| {
-            reads += 1;
-            std::future::ready(Ok(prompt_still_open(&nodes, &title)))
-        })
+        let (mut reads, mut presses) = (0, 0);
+        let error = confirm_closed(
+            || {
+                reads += 1;
+                std::future::ready(Ok(prompt_still_open(&nodes, &title)))
+            },
+            || {
+                presses += 1;
+                std::future::ready(Ok(()))
+            },
+        )
         .await
         .unwrap_err();
         assert_eq!(error.code, BrowserRefusalCode::BrowserConsentRequired);
         assert!(error.message.contains("remained open"));
         assert!(reads > 1);
+        assert!((2..=10).contains(&presses));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ignored_press_is_repeated_and_a_failed_look_is_not_the_end() {
+        let presses = std::sync::atomic::AtomicUsize::new(0);
+        let count = || presses.load(std::sync::atomic::Ordering::Relaxed);
+        let mut looks = 0;
+        let result = confirm_closed(
+            || {
+                looks += 1;
+                std::future::ready(if looks == 1 {
+                    Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        "not responding",
+                    ))
+                } else {
+                    Ok(count() < 2)
+                })
+            },
+            || {
+                presses.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(Ok(()))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, BrowserConsentOutcome::Accepted);
+        assert_eq!(count(), 2);
     }
 
     #[tokio::test(start_paused = true)]
@@ -681,9 +762,10 @@ mod tests {
             translate_bubble(),
         ]
         .into_iter();
-        let result = confirm_closed(|| {
-            std::future::ready(Ok(prompt_still_open(&snapshots.next().unwrap(), "Consent")))
-        })
+        let result = confirm_closed(
+            || std::future::ready(Ok(prompt_still_open(&snapshots.next().unwrap(), "Consent"))),
+            || std::future::ready(Ok(())),
+        )
         .await
         .unwrap();
         assert_eq!(result, BrowserConsentOutcome::Accepted);
