@@ -181,6 +181,31 @@ fn native_button_properties(element_ptr: usize) -> Result<(String, bool), Browse
     })
 }
 
+/// The same, without the focus: a press moves it to the pressed button even
+/// if Chromium then ignores the press. For a prompt that was proven before.
+fn native_button_class(element_ptr: usize) -> Result<(String, bool), BrowserRefusal> {
+    native_button_properties(element_ptr).map(|(class_name, _)| (class_name, false))
+}
+
+/// How Allow lies next to Cancel. It stays the same when the window moves.
+type ButtonLayout = (i32, i32, i32, i32);
+
+fn button_layout(nodes: &[UiaNode], actions: &ConsentActions<'_>) -> Option<ButtonLayout> {
+    let rect_of = |ptr: usize| {
+        nodes
+            .iter()
+            .find(|node| node.element_ptr == ptr)
+            .and_then(|node| node.rect)
+    };
+    let (allow, cancel) = (rect_of(actions.allow)?, rect_of(actions.cancel)?);
+    Some((
+        allow.0 - cancel.0,
+        allow.1 - cancel.1,
+        allow.2 - allow.0,
+        allow.3 - allow.1,
+    ))
+}
+
 fn edge_gap(first: (i32, i32, i32, i32), second: (i32, i32, i32, i32)) -> Option<i64> {
     let (first_left, first_top, first_right, first_bottom) = first;
     let (second_left, second_top, second_right, second_bottom) = second;
@@ -462,8 +487,29 @@ where
     }
 }
 
-/// Press Allow once more, if the prompt with this title is still there whole.
-async fn press_again(hwnd: u64, pid: u32, title: &str) -> Result<(), BrowserRefusal> {
+/// The Allow of the prompt that was pressed before: the same title, and the
+/// same buttons in the same places.
+fn same_allow<F>(
+    nodes: &[UiaNode],
+    title: &str,
+    layout: Option<ButtonLayout>,
+    properties: F,
+) -> Option<usize>
+where
+    F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
+{
+    let actions = exact_consent_actions_with(nodes, properties).ok()??;
+    (actions.title == title && layout.is_some() && button_layout(nodes, &actions) == layout)
+        .then_some(actions.allow)
+}
+
+/// Press Allow once more, if that prompt is still there.
+async fn press_again(
+    hwnd: u64,
+    pid: u32,
+    title: &str,
+    layout: Option<ButtonLayout>,
+) -> Result<(), BrowserRefusal> {
     prove_window_owner(hwnd, pid)?;
     let Ok(tree) =
         tokio::task::spawn_blocking(move || ConsentNodes(crate::uia::walk_tree(hwnd, None).nodes))
@@ -471,19 +517,16 @@ async fn press_again(hwnd: u64, pid: u32, title: &str) -> Result<(), BrowserRefu
     else {
         return Ok(());
     };
-    if let Ok(Some(actions)) = exact_consent_actions_with(&tree.0, native_button_properties) {
-        if actions.title == title {
-            // The prompt may go away in between; the next look tells.
-            let _ = cua_driver_core::blocking::run_blocking_section(|| unsafe {
-                invoke(actions.allow)
-            });
-        }
+    if let Some(allow) = same_allow(&tree.0, title, layout, native_button_class) {
+        // The prompt may go away in between; the next look tells.
+        let _ = cua_driver_core::blocking::run_blocking_section(|| unsafe { invoke(allow) });
     }
     Ok(())
 }
 
 fn exact_cancel_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusal> {
-    Ok(exact_consent_actions_with(nodes, native_button_properties)?.map(|actions| actions.cancel))
+    // Also after an Allow that Chromium ignored, which has the focus now.
+    Ok(exact_consent_actions_with(nodes, native_button_class)?.map(|actions| actions.cancel))
 }
 
 unsafe fn invoke(element_ptr: usize) -> Result<(), BrowserRefusal> {
@@ -568,6 +611,7 @@ pub async fn handle(
         match exact_consent_actions_with(&tree.0, native_button_properties) {
             Ok(Some(actions)) => {
                 let title = actions.title.to_owned();
+                let layout = button_layout(&tree.0, &actions);
                 // UIA Invoke is a synchronous cross-process call that can
                 // block for seconds on a busy browser; keep the runtime
                 // running meanwhile, with no await between the declared
@@ -594,7 +638,7 @@ pub async fn handle(
                     prove_window_owner(hwnd, pid)?;
                     Ok(prompt_still_open(&nodes.0, &title))
                 };
-                return confirm_closed(look, || press_again(hwnd, pid, &title)).await;
+                return confirm_closed(look, || press_again(hwnd, pid, &title, layout)).await;
             }
             Ok(None) => drop(tree),
             Err(error) => {
@@ -725,6 +769,31 @@ mod tests {
         assert!(error.message.contains("remained open"));
         assert!(reads > 1);
         assert!((2..=10).contains(&presses));
+    }
+
+    #[test]
+    fn the_same_prompt_is_known_again_with_the_focus_on_allow_and_no_other_is() {
+        let nodes = chromium_153_prompt("Consent", ["Settings", "Allow", "Cancel"]);
+        let layout = {
+            let actions = exact_consent_actions_with(&nodes, properties)
+                .unwrap()
+                .unwrap();
+            button_layout(&nodes, &actions)
+        };
+        // An ignored press left the focus on Allow: the first look refuses that.
+        let on_allow = |ptr| Ok((CHROMIUM_DIALOG_BUTTON_CLASS.to_owned(), ptr == 12));
+        assert!(exact_consent_actions_with(&nodes, on_allow).is_err());
+        let plain = |ptr| on_allow(ptr).map(|(class, _): (String, bool)| (class, false));
+        assert_eq!(same_allow(&nodes, "Consent", layout, plain), Some(12));
+        assert_eq!(same_allow(&nodes, "Another", layout, plain), None);
+        assert_eq!(same_allow(&nodes, "Consent", None, plain), None);
+        let mut moved = chromium_153_prompt("Consent", ["Settings", "Allow", "Cancel"]);
+        for rect in moved.iter_mut().filter_map(|node| node.rect.as_mut()) {
+            *rect = (rect.0 + 50, rect.1 + 9, rect.2 + 50, rect.3 + 9);
+        }
+        assert_eq!(same_allow(&moved, "Consent", layout, plain), Some(12));
+        let other = layout.map(|(x, y, w, h)| (-x, y, w, h));
+        assert_eq!(same_allow(&nodes, "Consent", other, plain), None);
     }
 
     #[tokio::test(start_paused = true)]
