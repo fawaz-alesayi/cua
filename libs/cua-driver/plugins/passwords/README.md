@@ -66,6 +66,10 @@ The agent's command stays the same. In WSL, use the Windows Python by its path,
 `/mnt/c/.../python.exe`, and the Windows path of this folder.
 `desktop-remove` takes the helper away.
 
+Your own programs outside the desktop can read from Bitwarden through the same
+helper: `desktop.ask(["list", "items"])` returns what `bw` prints. It only
+answers questions; it changes nothing.
+
 ## What keeps a password safe
 
 - It goes from your password manager's own tool into the page. It is not part

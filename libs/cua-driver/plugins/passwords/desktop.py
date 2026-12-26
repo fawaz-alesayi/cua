@@ -6,6 +6,7 @@ this plugin there, and passes on what the two say to each other."""
 
 import ctypes
 import getpass
+import json
 import os
 import re
 import secrets
@@ -23,6 +24,10 @@ HERE = Path(__file__).resolve().parent
 PIPE = r"\\.\pipe\%s-%s" % (APP, re.sub(r"\W", "_", getpass.getuser()))
 KEY = ROOT / "desktop.key"
 CHUNK = 65536
+# How a question for the vault begins; what an MCP client says never does.
+QUESTION = b"\0"
+# The owner's other programs may read through the helper, and nothing else.
+READS = (("sync",), ("list", "items"), ("get", "item"), ("get", "totp"))
 
 
 def outside():
@@ -56,7 +61,50 @@ def serve(more):
             threading.Thread(target=attend, args=(agent, more), daemon=True).start()
 
 
+def look(args):
+    """Bitwarden's answer to one of READS, for the owner's own programs."""
+    import vault
+
+    try:
+        host.require(
+            isinstance(args, list)
+            and all(isinstance(a, str) for a in args)
+            and any(tuple(args[: len(r)]) == r for r in READS),
+            "bad_request",
+        )
+        return dict(ok=True, out=vault.bw(*args, timeout=90))
+    except host.GuardError as ex:
+        return dict(ok=False, error=str(ex))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return dict(ok=False, error="vault_request_failed")
+
+
+def ask(args):
+    """look(), from wherever the program runs."""
+    if not outside():
+        return look(args)
+    helper = reach()
+    try:
+        helper.send_bytes(QUESTION + json.dumps(args).encode())
+        if helper.poll(200):
+            return json.loads(helper.recv_bytes())
+    except (OSError, EOFError, ValueError):
+        pass
+    finally:
+        helper.close()
+    return dict(ok=False, error="vault_request_failed")
+
+
 def attend(agent, more):
+    try:
+        first = agent.recv_bytes()
+        if first.startswith(QUESTION):
+            agent.send_bytes(json.dumps(look(json.loads(first[1:]))).encode())
+            agent.close()
+            return
+    except (OSError, EOFError, ValueError):
+        agent.close()
+        return
     python = Path(sys.executable).with_name("python.exe")
     child = subprocess.Popen(
         [str(python), str(HERE), "mcp", *more],
@@ -77,8 +125,9 @@ def attend(agent, more):
     threading.Thread(target=back, daemon=True).start()
     try:
         while True:
-            child.stdin.write(agent.recv_bytes())
+            child.stdin.write(first)
             child.stdin.flush()
+            first = agent.recv_bytes()
     except (OSError, EOFError):
         pass
     try:

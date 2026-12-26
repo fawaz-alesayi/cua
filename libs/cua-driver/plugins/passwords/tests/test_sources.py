@@ -10,12 +10,14 @@ import sys
 import tempfile
 import time
 import unittest
+from multiprocessing import Pipe
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import codes
+import desktop
 import host
 import keep
 import providers
@@ -552,6 +554,28 @@ class Unlocking(Base):
         self.refused("vault_locked", vault.bw, "list", "items")
         self.assertEqual(self.did().count("unlock"), 1)
         self.assertNotIn(vault.MASTER, self.kept)
+
+
+class Asking(Unlocking):
+    """The owner's other programs, through the helper on the desktop."""
+
+    def test_only_reading_is_answered(self):
+        self.assertEqual(desktop.look(["list", "items"]), dict(ok=True, out="[]"))
+        for bad in (["delete", "item", "x"], ["list"], ["unlock", "--raw"], ["export"], "list items", [1], []):
+            self.assertEqual(desktop.look(bad), dict(ok=False, error="bad_request"))
+        self.assertEqual(set(self.did()), {"list"})
+
+    def test_a_locked_vault_opens_for_them_too_or_they_hear_why(self):
+        self.valid = "X" * 44
+        self.assertEqual(desktop.look(["sync"]), dict(ok=False, error="vault_locked"))
+        self.kept[vault.MASTER] = self.right
+        self.assertTrue(desktop.look(["sync"])["ok"])
+
+    def test_a_question_is_answered_on_the_agents_pipe(self):
+        here, there = Pipe()
+        here.send_bytes(desktop.QUESTION + b'["list", "items"]')
+        desktop.attend(there, [])
+        self.assertEqual(json.loads(here.recv_bytes()), dict(ok=True, out="[]"))
 
 
 class Keeping(unittest.TestCase):

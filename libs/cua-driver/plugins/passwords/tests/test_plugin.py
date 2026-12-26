@@ -172,7 +172,13 @@ class Whole(unittest.TestCase):
             env=env,
         )
         cls.number = 0
-        cls.start = cls.rpc(
+        cls.start = cls.hello()
+
+    META = None
+
+    @classmethod
+    def hello(cls):
+        return cls.rpc(
             "initialize",
             protocolVersion="2025-06-18",
             capabilities={},
@@ -201,6 +207,8 @@ class Whole(unittest.TestCase):
     @classmethod
     def rpc(cls, method, **params):
         cls.number += 1
+        if cls.META:
+            params["_meta"] = cls.META
         cls.mcp.stdin.write(
             json.dumps(dict(jsonrpc="2.0", id=cls.number, method=method, params=params)) + "\n"
         )
@@ -391,6 +399,24 @@ class Whole(unittest.TestCase):
         self.open("/reveal")
         self.call("login", account="someone")
         self.assertIn("locked", self.text)
+
+
+class WithoutHandshake(Whole):
+    """The same with protocol 2026-07-28, where nothing is agreed beforehand."""
+
+    META = {
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+
+    @classmethod
+    def hello(cls):
+        return cls.rpc("server/discover")
+
+    def call(self, tool, **args):
+        text = super().call(tool, **args)
+        self.assertNotIn("metadata", text)
+        return text
 
 
 if __name__ == "__main__":

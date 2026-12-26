@@ -58,7 +58,13 @@ async function browser(args) {
 async function main() {
   const send = (m) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
   let last = start().catch((e) => { process.stderr.write(e.message.split('\n')[0] + '\n'); process.exit(1); });
+  // Like the driver: without a handshake, each request has to say what the client speaks.
+  let greeted = false;
   const one = async (m) => {
+    if (m.method === 'initialize') greeted = true;
+    else if (m.id !== undefined && !greeted && m.params?._meta?.['io.modelcontextprotocol/protocolVersion'] !== '2026-07-28')
+      return send({ id: m.id, error: { code: -32602, message: 'Missing required per-request MCP metadata' } });
+    if (m.method === 'server/discover') return send({ id: m.id, result: { supportedVersions: ['2026-07-28'], capabilities: { tools: {} }, instructions: 'Driver.', resultType: 'complete' } });
     if (m.method === 'initialize') send({ id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '0' }, instructions: 'Driver.' } });
     else if (m.method === 'tools/list') send({ id: m.id, result: { tools: [{ name: 'browser', inputSchema: { type: 'object' } }] } });
     else if (m.method === 'tools/call') send({ id: m.id, result: await browser(m.params.arguments || {}) });

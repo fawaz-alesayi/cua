@@ -32,6 +32,9 @@ PASSKEYS = (HERE / "passkeys.js").read_text(encoding="utf-8")
 OURS = {tool["name"] for tool in words.TOOLS}
 PREFIX = "passwords-"
 REPLY = re.compile(r"@@(\{.*\})@@", re.S)
+# Since protocol 2026-07-28 there is no handshake: each request says again what
+# the client speaks, and the driver refuses one that does not.
+SPEAKS = "io.modelcontextprotocol/"
 TAB = re.compile(r"^Tabs: \*(t\d+)\b", re.M)
 STEP = re.compile(r"^(?:\d+\. (?:eval|cdp|tab|open|close|show)\b|\d+/\d+ OK,)")
 # Texted codes: how far back one may have come for this sign-in.
@@ -490,6 +493,7 @@ class Server:
         self.out, self.into = threading.Lock(), threading.Lock()
         self.waiting, self.listing, self.starting = {}, set(), set()
         self.number = 0
+        self.speaks = {}
         self.plugin = Plugin(self.ask)
 
     def send(self, message):
@@ -508,6 +512,8 @@ class Server:
             self.number += 1
             ident = PREFIX + str(self.number)
         box = self.waiting[ident] = queue.Queue()
+        if self.speaks:
+            params = dict(params, _meta=self.speaks)
         try:
             self.forward(dict(jsonrpc="2.0", id=ident, method=method, params=params))
             reply = box.get(timeout=timeout)
@@ -550,6 +556,8 @@ class Server:
         os._exit(self.child.wait() or 0)
 
     def answer(self, ident, job, *args):
+        modern = bool(self.speaks)
+
         def run():
             try:
                 result = job(*args)
@@ -561,6 +569,8 @@ class Server:
                 # The class only: an error's text can quote what it was about.
                 text = "The password plugin failed (%s). Report it." % type(ex).__name__
                 result = dict(isError=True, content=[dict(type="text", text=text)])
+            if modern:
+                result = dict(result, resultType="complete")
             self.send(self.plugin.hidden.clean(dict(jsonrpc="2.0", id=ident, result=result)))
 
         threading.Thread(target=run, daemon=True).start()
@@ -574,10 +584,13 @@ class Server:
             method, ident = message.get("method"), message.get("id")
             if ident is not None and method == "tools/list":
                 self.listing.add(ident)
-            if ident is not None and method == "initialize":
+            if ident is not None and method in ("initialize", "server/discover"):
                 self.starting.add(ident)
             if ident is not None and method == "tools/call":
                 params = message.get("params") or {}
+                said = params.get("_meta")
+                said = said if isinstance(said, dict) else {}
+                self.speaks = {k: v for k, v in said.items() if k.startswith(SPEAKS)}
                 name, args = params.get("name"), params.get("arguments") or {}
                 if name in OURS:
                     self.answer(ident, self.plugin.tool, name, args)
